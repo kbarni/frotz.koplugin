@@ -326,6 +326,19 @@ function Frotz:_startGame(gamefile)
     -- rows is advertised tall so the VM never paginates; the UI owns paging.
     local rows = 200
 
+    -- TADS 2 (.gam) dies with "stack smashing detected" before its first update
+    -- if the handshake advertises 256 columns or more — its osifc layer carries
+    -- fixed 256-byte line buffers. 255 is fine, 256 is fatal; TADS 3 is immune
+    -- (tested to 1000). Only a very wide screen at a small font gets near it
+    -- (a Scribe at 1860px with a ~7px advance is ~265), but the failure mode is
+    -- a dead VM with nothing on screen, so clamp it.
+    -- Clamp ONLY what we send the VM: GameView keeps the true `cols`, so the
+    -- transcript still wraps to the full screen width.
+    local engine_cols = cols
+    if Resolver.ext_of(gamefile) == "gam" then
+        engine_cols = math.min(cols, 200)
+    end
+
     self:_pushRecent(gamefile)
 
     -- Per-game save directory holds the numbered slots and the autosave.
@@ -367,7 +380,7 @@ function Frotz:_startGame(gamefile)
             logger.err("Frotz: session error:", transport)
             return
         end
-        local engine = RemGlk:new(transport, rapidjson, cols, rows)
+        local engine = RemGlk:new(transport, rapidjson, engine_cols, rows)
 
         local game_view = GameView:new{
             engine       = engine,
