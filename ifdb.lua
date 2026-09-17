@@ -22,6 +22,9 @@
 -- Twine has no file format of its own on IFDB (its links are `hypertextgame`,
 -- shared with web ports of parser games), so it is selected by authoring
 -- system: `system:twine`, which IFDB also accepts next to free text.
+-- TADS has both: `format:*tads*` for filters-only queries (bare `format:tads2`
+-- returns 0 — same wildcard quirk as z-code) and `system:tads` beside free
+-- text. Verified live 2026-09-17.
 
 local M = {}
 
@@ -32,18 +35,27 @@ M.PAGE_SIZE = 100  -- IFDB's fixed page size; a full page means "maybe more"
 M.FORMAT_FILTERS = {
     zcode = "format:*z-code*",
     glulx = "format:*glulx*",
+    tads  = "format:*tads*",
+    twine = "system:twine",
+}
+-- Filters usable NEXT TO FREE TEXT. `format:` errors out there, but `system:`
+-- does not, so a choice covering exactly one of these can still be filtered
+-- server-side instead of by isLikelySupported.
+M.SYSTEM_FILTERS = {
+    tads  = "system:tads",
     twine = "system:twine",
 }
 -- Format choice (the browser's setting) → the format keys it covers. "both"
--- predates Twine support and keeps meaning Z-machine + Glulx.
+-- predates Twine and TADS support and keeps meaning Z-machine + Glulx.
 M.FORMAT_SETS = {
-    all   = { "zcode", "glulx", "twine" },
+    all   = { "zcode", "glulx", "tads", "twine" },
     both  = { "zcode", "glulx" },
     zcode = { "zcode" },
     glulx = { "glulx" },
+    tads  = { "tads" },
     twine = { "twine" },
 }
-M.FORMAT_CHOICES = { "all", "both", "zcode", "glulx", "twine" }
+M.FORMAT_CHOICES = { "all", "both", "zcode", "glulx", "tads", "twine" }
 
 -- Browse lists. IFDB returns nothing for an empty query, so each preset carries
 -- at least the format filter (added by presetQueries).
@@ -62,10 +74,15 @@ M.LINK_FORMATS = {
     ["blorb/zcode"] = { ext = "zblorb", vm = "bocfel", label = "Z-machine, blorb" },
     ["glulx"]       = { ext = "ulx",    vm = "git",    label = "Glulx" },
     ["blorb/glulx"] = { ext = "gblorb", vm = "git",    label = "Glulx, blorb" },
+    ["tads2"]       = { ext = "gam",    vm = "tadsr",  label = "TADS 2" },
+    ["tads3"]       = { ext = "t3",     vm = "tadsr",  label = "TADS 3" },
 }
 
 -- Authoring systems that never produce Z-code or Glulx. Matched as whole words
--- against the lowercased `devsys`, so "ink" does not hit "Inform".
+-- against the lowercased `devsys`, so "ink" does not hit "Inform". TADS and the
+-- Twine systems stay listed here because the statement is true of them, but
+-- isLikelySupported tests them against their own choice first — they are
+-- playable, just not as Z-code or Glulx.
 local UNSUPPORTED_SYSTEMS = {
     "tads", "adrift", "hugo", "alan", "quest", "choicescript", "ink",
     "inklewriter", "ren'py", "renpy", "adventuron", "texture", "squiffy",
@@ -76,8 +93,22 @@ local UNSUPPORTED_SYSTEMS = {
 -- a few as "Twine, Harlowe"). Matched like UNSUPPORTED_SYSTEMS.
 local TWINE_SYSTEMS = { "twine", "harlowe", "sugarcube", "chapbook", "snowman", "tweego" }
 
+-- Authoring systems whose games are TADS story files (.gam / .t3). IFDB writes
+-- them as "TADS 2" / "TADS 3", which systemIn's word match reduces to "tads".
+local TADS_SYSTEMS = { "tads" }
+
 -- Zip members that are pages about the story rather than the story.
 local NOT_STORY_PAGES = { "walkthrough", "%f[%a]hints?%f[%A]", "solution", "readme", "credits", "offline" }
+
+-- Packaging we cannot open. IFDB tags these with the story's own format — a
+-- BinHex'd Mac release of a TADS game is `format:"tads2"` on a .hqx URL — so
+-- without this they would be taken for bare story files and renamed .gam.
+-- (.zip is absent on purpose: playableLinks handles archives it can unpack.)
+local NOT_STORY_ARCHIVES = {
+    hqx = true, sit = true, sitx = true, bin = true, exe = true, dmg = true,
+    iso = true, tar = true, gz = true, tgz = true, bz2 = true, rar = true,
+    ["7z"] = true, cab = true, msi = true, deb = true, rpm = true,
+}
 
 -- ── small helpers ────────────────────────────────────────────────────────────
 
@@ -178,9 +209,13 @@ function M.searchQueries(text, format_choice)
         end
         return out, true
     end
-    if format_choice == "twine" then
-        -- Unlike format:, system: works alongside free text.
-        return { { query = text .. " " .. M.FORMAT_FILTERS.twine .. " downloadable:yes", format = "twine" } }, true
+    -- Unlike format:, system: works alongside free text — so a choice covering
+    -- exactly one system-selected format (twine, tads) is still filtered by the
+    -- server. Anything broader falls back to isLikelySupported on our side.
+    local formats = formatsFor(format_choice)
+    if #formats == 1 and M.SYSTEM_FILTERS[formats[1]] then
+        local f = formats[1]
+        return { { query = text .. " " .. M.SYSTEM_FILTERS[f] .. " downloadable:yes", format = f } }, true
     end
     return { { query = text .. " downloadable:yes" } }, false
 end
@@ -302,6 +337,11 @@ function M.isTwineSystem(devsys)
     return type(devsys) == "string" and systemIn(TWINE_SYSTEMS, devsys)
 end
 
+--- Whether a game's authoring system (IFDB's `devsys`) is TADS.
+function M.isTadsSystem(devsys)
+    return type(devsys) == "string" and systemIn(TADS_SYSTEMS, devsys)
+end
+
 --- Whether a game's authoring system can produce a format of the choice:
 --- Z-code/Glulx for any system not known to be something else, Twine for the
 --- Twine systems. Unknown or custom systems count as yes: the detail screen
@@ -311,10 +351,15 @@ function M.isLikelySupported(devsys, format_choice)
     if not devsys or devsys == "" then return true end
     local parser = includes(format_choice, "zcode") or includes(format_choice, "glulx")
     local twine  = includes(format_choice, "twine")
+    local tads   = includes(format_choice, "tads")
     for part in devsys:gmatch("[^,/;]+") do
         if part:match("%S") then
+            -- Twine and TADS are playable but never as Z-code/Glulx, so they
+            -- answer to their own choice and skip the parser test below.
             if systemIn(TWINE_SYSTEMS, part) then
                 if twine then return true end
+            elseif systemIn(TADS_SYSTEMS, part) then
+                if tads then return true end
             elseif parser and not systemIn(UNSUPPORTED_SYSTEMS, part) then
                 return true
             end
@@ -472,13 +517,16 @@ function M.playableLinks(game, resolver)
         -- that is not a Twine game's story.
         local twine  = twine_game and l.is_game and name
                        and (html or (zip and l.format == "hypertextgame"))
-        local keep   = twine or (l.is_game and name and not html and (by_ext or known))
+        local packed = ext and NOT_STORY_ARCHIVES[ext]
+        local keep   = twine or (l.is_game and name and not html and not packed
+                                 and (by_ext or known))
         if twine then
             known, by_ext = nil, "twine"
         end
         if keep then
             local label = known and known.label
                           or (by_ext == "twine" and "Twine")
+                          or (by_ext == "tadsr" and (ext == "gam" and "TADS 2" or "TADS 3"))
                           or (by_ext == "git" and "Glulx" or "Z-machine")
             local filename = name
             if not zip and known and by_ext ~= known.vm then

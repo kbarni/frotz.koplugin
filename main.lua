@@ -222,7 +222,7 @@ function Frotz:_openFileBrowser()
     UIManager:show(PathChooser:new{
         select_directory = false,
         path             = start_dir,
-        -- Show Z-machine, Glulx and Twine games (resolved by extension).
+        -- Show Z-machine, Glulx, TADS and Twine games (resolved by extension).
         -- KOReader's FileChooser reads this as `file_filter` (not `filter_func`),
         -- and only honours it when `show_unsupported` is false.
         show_unsupported = false,
@@ -270,9 +270,18 @@ function Frotz:_saveDirFor(gamefile)
     return DataStorage:getDataDir() .. "/frotz_saves/" .. safe_name
 end
 
--- Glk VMs write their own save format; the Twine player writes JSON.
+-- Glk VMs write their own save format; the Twine player writes JSON. The
+-- extension is mostly cosmetic — what matters is that a fileref answer has
+-- *some* extension, or RemGlk appends ".glksave" to it (rgfref.c) and the slot
+-- file lands somewhere we do not look — but an honest one helps when the save
+-- folder is opened on a computer.
 local function save_ext_for(gamefile)
-    return Resolver.vm_for(gamefile) == "twine" and ".json" or ".qzl"
+    local vm = Resolver.vm_for(gamefile)
+    if vm == "twine" then return ".json" end
+    if vm == "tadsr" then
+        return Resolver.ext_of(gamefile) == "gam" and ".sav" or ".t3v"
+    end
+    return ".qzl"
 end
 
 function Frotz:_autosavePathFor(gamefile)
