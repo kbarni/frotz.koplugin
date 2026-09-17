@@ -16,7 +16,7 @@ The plugin is text-focused. Illustrations *are* available: the story shows a lin
 ## Features
 
 - Should work on most platforms where KOReader is available
-- Z-machine, Glulx (Inform 7) and Twine games
+- Z-machine, Glulx (Inform 7), TADS 2/3 and Twine games
 - Native KOReader rendering: status bar, styled text, single-key and line input
 - Simple save and restore (per game and with slots), including autosave on closing
 - Recent games list, so you can pick up a game you played before without browsing for it again
@@ -34,7 +34,7 @@ To run, tap *Interactive fiction* in the *Tools* menu.
 
 ### Interpreter binaries
 
-Each architecture ships the interpreter binaries `bocfel` (Z-machine), `git` (Glulx) and `qjs` (QuickJS, for Twine) under `binaries/<arch>/`. The plugin picks the right one for your device automatically; you only need the folder matching your device:
+Each architecture ships the interpreter binaries `bocfel` (Z-machine), `git` (Glulx), `tadsr` (TADS 2/3) and `qjs` (QuickJS, for Twine) under `binaries/<arch>/`. The plugin picks the right one for your device automatically; you only need the folder matching your device:
 
 | Folder | Architecture | Devices |
 |--------|--------------|---------|
@@ -51,6 +51,7 @@ On some devices you need to make the binaries **executable**. Open a terminal an
 cd koreader/plugins/frotz.koplugin/binaries/<arch>
 chmod +x bocfel
 chmod +x git
+chmod +x tadsr
 chmod +x qjs
 ```
 
@@ -59,7 +60,7 @@ chmod +x qjs
 *Find games on IFDB…* opens a browser for the [Interactive Fiction Database](https://ifdb.org) (needs an internet connection):
 
 - Lists: *Top rated*, *Most rated*, *Newest releases*, *Short games*, *Surprise me*
-- Filtering by supported game format: all, Z-machine + Glulx, Z-machine, Glulx or Twine (tap *Formats* to choose)
+- Filtering by supported game format: all, Z-machine + Glulx, Z-machine, Glulx, TADS or Twine (tap *Formats* to choose)
 - Twine games can be downloaded only when the files are available: an `.html` file or a zip (usually on the IF Archive); games published only online (itch.io, philome.la) cannot
 - *Search…* by title or author, or with IFDB filters such as `tag:horror`, `author:"Emily Short"`, `rating:4-`, `playtime:-1h`
 - Tap a game to see its description, rating, play time, tags and cover, and to **Download** it. Zip files are unpacked automatically; the game is saved to the download folder (default `koreader/ifgames/<game title>/`) and can be started right away
