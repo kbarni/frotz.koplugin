@@ -164,6 +164,13 @@ function GameView:init()
     self._last_marked     = nil        -- last Twine page, to skip identical repaints
     self._timer_pending   = false      -- a timer tick held back by an unread page
     self._keyboard_height = 0
+    -- Command history (this session, newest last), recalled with Up/Down.
+    -- _hist_pos is the entry currently shown (nil = editing a fresh line), and
+    -- _hist_draft is what was typed before recall started, so stepping back past
+    -- the newest command returns it.
+    self._history         = {}
+    self._hist_pos        = nil
+    self._hist_draft      = nil
     -- Default the on-screen keyboard OFF when a physical/Bluetooth keyboard is
     -- active. HIDPassthrough / the externalkeyboard plugin flip
     -- Device:hasKeyboard() to true while one is connected, so that's our signal.
@@ -373,6 +380,15 @@ function GameView:_build()
             end
             return orig_show(iw, ...)
         end
+
+        -- Up/Down recall earlier commands instead of moving the cursor between
+        -- lines: the command field is a single line, so there is no line to move
+        -- to. Both ways of pressing an arrow land here — the on-screen
+        -- keyboard's arrows (symbols page) call VirtualKeyboard:upLine(), which
+        -- calls the input box's, and a physical keyboard's arrows reach
+        -- InputText:onKeyPress, which calls the same methods.
+        self._input_widget.upLine   = function() gameview:_recallHistory(-1) end
+        self._input_widget.downLine = function() gameview:_recallHistory(1) end
     end
 
     local send_btn = Button:new{
@@ -675,6 +691,81 @@ function GameView:getFocusableWidgetXY()
 end
 
 function GameView:moveFocusTo()
+    return false
+end
+
+-- ── Command history ────────────────────────────────────────────────────────────
+-- The commands typed this session, recalled with Up/Down like a shell prompt.
+-- Kept in memory only: it is a typing aid for the session in front of you, not
+-- something worth writing to disk on every turn.
+
+local MAX_HISTORY = 50
+
+function GameView:_pushHistory(cmd)
+    if not cmd or cmd == "" then return end
+    -- Repeating the same command (very common: "look", "wait") should not fill
+    -- the history with copies of itself.
+    if self._history[#self._history] ~= cmd then
+        self._history[#self._history + 1] = cmd
+        if #self._history > MAX_HISTORY then table.remove(self._history, 1) end
+    end
+    self._hist_pos   = nil
+    self._hist_draft = nil
+end
+
+-- delta -1 = one command older, +1 = one newer. Stepping newer past the last
+-- command restores whatever was half-typed when recall started.
+function GameView:_recallHistory(delta)
+    if self._polling or #self._history == 0 then return end
+    local n = #self._history
+
+    local pos
+    if self._hist_pos == nil then
+        if delta > 0 then return end        -- nothing newer than what you're typing
+        self._hist_draft = self._input_widget:getText() or ""
+        pos = n
+    else
+        pos = self._hist_pos + delta
+        if pos < 1 then pos = 1 end
+        if pos > n then                      -- back to the half-typed line
+            self._hist_pos = nil
+            self:_setInputText(self._hist_draft or "")
+            return
+        end
+    end
+
+    self._hist_pos = pos
+    self:_setInputText(self._history[pos])
+end
+
+-- setText leaves the cursor where it was; put it after the recalled text so the
+-- command can be edited or sent straight away. Method names vary across KOReader
+-- versions, hence the guards.
+function GameView:_setInputText(text)
+    local iw = self._input_widget
+    iw:setText(text)
+    if iw.moveCursorToCharPos then
+        pcall(function() iw:moveCursorToCharPos(#text + 1) end)
+    elseif iw.goToEnd then
+        pcall(function() iw:goToEnd() end)
+    end
+    UIManager:setDirty(self, "ui")
+end
+
+-- A physical keyboard's Up/Down only reaches InputText:upLine/downLine (which we
+-- rebound above) while the field has text in it: when it is empty, InputText
+-- declines the key so a FocusManager can move focus, and the event falls through
+-- to us. An empty field is exactly when the last command is wanted back, so
+-- catch it here. Anything else is left alone.
+function GameView:onKeyPress(key)
+    if not key then return false end
+    if key["Up"] then
+        self:_recallHistory(-1)
+        return true
+    elseif key["Down"] then
+        self:_recallHistory(1)
+        return true
+    end
     return false
 end
 
@@ -1020,6 +1111,7 @@ function GameView:onSubmit()
     -- line input: echo the command immediately for responsiveness. The VM also
     -- echoes it as an "input"-styled run, which _storyToBuf drops to avoid a dup.
     local cmd = raw:match("^%s*(.-)%s*$") or ""
+    self:_pushHistory(cmd)
     self:_cancelTimer()
     if self.transcript ~= "" then
         self.transcript = self.transcript .. "\n"
