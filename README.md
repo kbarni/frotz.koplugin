@@ -20,6 +20,7 @@ The plugin is text-focused. Illustrations *are* available: the story shows a lin
 - Native KOReader rendering: status bar, styled text, single-key and line input
 - Simple save and restore (per game and with slots), including autosave on closing
 - Recent games list, so you can pick up a game you played before without browsing for it again
+- Per-game notes: the pencil in the header opens a floating notepad over the story (maps, puzzles, things to try), kept with that game's saves
 - Built-in game finder: browse and search [IFDB](https://ifdb.org), read a game's description and rating, download it and play
 - Illustrations from the game's blorb or a Twine story's pictures, opened full screen from the story or the menu
 - Word lookup in dictionaries or Wikipedia, just like in KOReader
