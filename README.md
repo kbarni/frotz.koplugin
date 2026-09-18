@@ -65,6 +65,13 @@ chmod +x qjs
 - *Search…* by title or author, or with IFDB filters such as `tag:horror`, `author:"Emily Short"`, `rating:4-`, `playtime:-1h`
 - Tap a game to see its description, rating, play time, tags and cover, and to **Download** it. Zip files are unpacked automatically; the game is saved to the download folder (default `koreader/ifgames/<game title>/`) and can be started right away
 
+### Simple UI
+
+If the Simple UI plugin (`simpleui.koplugin`) is installed, the plugin plugs into it in two places:
+
+- a **quick action** called *Interactive Fiction*, which can be put on the bottom bar or in a Quick Actions row like any built-in action; it opens the *Recent games* list, or the game browser when you haven't played anything yet
+- a **homescreen list** of the games you played last, switched on in Simple UI's *Arrange* list: tap a game to resume it (*saved* marks one with an autosave), and choose how many are listed in the module's *Games shown* setting
+
 ## About interactive fiction games
 
 Interactive fiction was a major game genre at the beginning of the 1980s. It was well suited to the first PCs, which lacked graphics and processing power. It started with *Colossal Cave Adventure* in the late '70s and became mainstream with the *Zork* trilogy, which had a more advanced interpreter with more commands, better puzzles and larger worlds.
