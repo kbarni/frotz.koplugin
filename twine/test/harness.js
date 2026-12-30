@@ -4,11 +4,16 @@ import * as std from "std";
 import { extract } from "../extract.js";
 import { Engine } from "../engine.js";
 import { createFormat } from "../formats/index.js";
+import { ImageTable } from "../images.js";
 
 export function loadEngine(path, opts) {
     const html = std.loadFile(path);
     if (html === null) throw new Error("can't read " + path);
-    return loadEngineFromHtml(html, opts);
+    const engine = loadEngineFromHtml(html, opts);
+    // Pictures beside the story or inside it show up (some are links); data:
+    // ones are decoded there.
+    if (opts && opts.images) engine.images = new ImageTable(path, opts.images);
+    return engine;
 }
 
 export function loadEngineFromHtml(html, { seed = 1, answers = [] } = {}) {

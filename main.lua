@@ -476,7 +476,10 @@ function Frotz:_startGame(gamefile)
         end
         -- data: images are decoded into the game's save folder, not /tmp
         -- (a small RAM disk on e-readers).
-        extra_args = { player, "--images=" .. save_dir .. "/images" }
+        -- The story's own saved games and achievements outlast a session
+        -- there too (twine/store.js).
+        extra_args = { player, "--images=" .. save_dir .. "/images",
+            "--store=" .. save_dir .. "/twine_store.dat" }
     end
 
     local function launch(auto_restore)

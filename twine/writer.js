@@ -36,6 +36,7 @@ export class Writer {
         if (base) Object.assign(this.st, base);
         this.link = 0;
         this.tags = [];
+        this.tagBase = 0;       // tags below it belong to an enclosing scope
     }
 
     snapshot() { return Object.assign({}, this.st); }
@@ -121,6 +122,11 @@ export class Writer {
     }
 
     error(message) {
+        // Nobody sees an error in silent code (StoryInit, <<silently>>): log it.
+        if (this.st.hidden > 0) {
+            this.engine.note("error in hidden text: " + message);
+            return;
+        }
         const prev = this.link;
         this.link = 0;
         this.st.bold++;
@@ -198,16 +204,26 @@ export class Writer {
             this.engine.image(this, attrs);
             return;
         }
+        if (name === "input" && this.engine.format.onHtmlInput) {
+            this.engine.format.onHtmlInput(attrs, this);
+            return;
+        }
         if (VOID.has(name) || selfClosing) return;
 
         const undo = [];
-        const hidden = HIDE.has(name) || "hidden" in attrs
+        // An element a format can unhide later (it says so by naming the classes
+        // the stylesheet hides) keeps its text, in a hidden region.
+        const canShow = this.engine.hiddenClasses;
+        const styledAway = "hidden" in attrs
             || /display\s*:\s*none|visibility\s*:\s*hidden/i.test(attrs.style || "");
-        if (hidden) { st.hidden++; undo.push(() => { st.hidden--; }); }
+        const later = canShow && (attrs.id || attrs.class) && !HIDE.has(name)
+            && (styledAway || (attrs.class || "").split(/\s+/).some((c) => canShow.has(c)));
+        if (!later && (HIDE.has(name) || styledAway)) { st.hidden++; undo.push(() => { st.hidden--; }); }
         if (PARA.has(name)) {
             this.paragraph();
             undo.push(() => this.paragraph());
-        } else if (LINE.has(name)) {
+        } else if (LINE.has(name) || /position\s*:\s*(?:fixed|absolute)/i.test(attrs.style || "")) {
+            // (A button pinned to a corner of the window gets a line of its own.)
             this.lineBreak();
             undo.push(() => this.lineBreak());
         }
@@ -247,13 +263,27 @@ export class Writer {
         }
         if (names.length) {
             const rid = this.openRegion(names);
+            if (later) this.engine.hideRegion(rid, true);
             undo.push(() => this.closeRegion(rid));
         }
         this.tags.push({ name, undo });
     }
 
+    // Run fn as a separate piece of HTML, as a Harlowe hook is: tags it leaves
+    // open end with it, and it can't close the ones around it.
+    scoped(fn) {
+        const base = this.tagBase;
+        this.tagBase = this.tags.length;
+        try {
+            fn();
+        } finally {
+            while (this.tags.length > this.tagBase) this._popTag();
+            this.tagBase = base;
+        }
+    }
+
     closeTag(name) {
-        for (let i = this.tags.length - 1; i >= 0; i--) {
+        for (let i = this.tags.length - 1; i >= this.tagBase; i--) {
             if (this.tags[i].name !== name) continue;
             while (this.tags.length > i) this._popTag();
             return;
@@ -278,10 +308,18 @@ function lastEndsSpace(out) {
     return !!last && /[ \t]$/.test(last.text);
 }
 
-export function visibleRuns(runs) {
+// Regions marked hidden are left out.
+export function visibleRuns(runs, regions) {
     const out = [];
+    const hidden = new Set();
     let nl = -1;   // newlines just written; -1 = nothing written yet
     for (const r of runs) {
+        if (r.mark !== undefined && regions) {
+            const region = regions.get(r.region);
+            if (r.mark === "open" && region && region.hidden) hidden.add(r.region);
+            else if (r.mark === "close") hidden.delete(r.region);
+        }
+        if (hidden.size) continue;
         if (r.img) {
             // Visible content, never merged; a copy, so the player can annotate it.
             nl = 0;

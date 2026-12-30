@@ -59,3 +59,36 @@ export function renderLinksAndHtml(engine, w, text) {
     }
     w.markup(text.slice(last));
 }
+
+// ── author CSS ───────────────────────────────────────────────────────────────
+// Looks don't matter here, but what a stylesheet hides does.
+
+// Selectors of the rules that hide what they match. @media blocks are left out:
+// they describe other screens.
+export function hiddenSelectors(styles) {
+    const css = styles.join("\n").replace(/\/\*[\s\S]*?\*\//g, "")
+        .replace(/@media[^{]*\{(?:[^{}]*\{[^{}]*\})*[^{}]*\}/g, "");
+    const out = [];
+    for (const m of css.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+        if (!/display\s*:\s*none/i.test(m[2])) continue;
+        out.push(...m[1].split(",").map((s) => s.trim()).filter(Boolean));
+    }
+    return out;
+}
+
+// Class names a plain `.name { display: none }` rule hides.
+export function hiddenClasses(selectors) {
+    return new Set(selectors.filter((s) => /^\.[\w-]+$/.test(s)).map((s) => s.slice(1)));
+}
+
+// Is the format's sidebar (`bar`: "#ui-bar", "tw-sidebar") hidden on a passage
+// with these tags? Formats put the tags on the page as classes or data-tags:
+//   tw-sidebar {…}   html.no-sidebar tw-sidebar {…}   body[data-tags~="x"] #ui-bar {…}
+export function sidebarHidden(selectors, bar, tags) {
+    return selectors.some((s) => {
+        if (s !== bar && !s.endsWith(" " + bar)) return false;
+        const need = [...s.slice(0, -bar.length).matchAll(/\.([\w-]+)|\[(?:data-)?tags~?=["']?([\w-]+)["']?\]/g)]
+            .map((m) => m[1] || m[2]);
+        return need.every((t) => tags.includes(t));
+    });
+}
