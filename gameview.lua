@@ -2,13 +2,16 @@ local Blitbuffer       = require("ffi/blitbuffer")
 local Button           = require("ui/widget/button")
 local ButtonDialog     = require("ui/widget/buttondialog")
 local ConfirmBox       = require("ui/widget/confirmbox")
+local DataStorage      = require("datastorage")
 local Device           = require("device")
 local FrameContainer   = require("ui/widget/container/framecontainer")
 local Geom             = require("ui/geometry")
 local GestureRange     = require("ui/gesturerange")
 local HorizontalGroup  = require("ui/widget/horizontalgroup")
 local HorizontalSpan   = require("ui/widget/horizontalspan")
+local IconButton       = require("ui/widget/iconbutton")
 local InfoMessage      = require("ui/widget/infomessage")
+local InputDialog      = require("ui/widget/inputdialog")
 local InputText        = require("ui/widget/inputtext")
 local LeftContainer    = require("ui/widget/container/leftcontainer")
 local LineWidget       = require("ui/widget/linewidget")
@@ -164,6 +167,13 @@ function GameView:init()
     self._last_marked     = nil        -- last Twine page, to skip identical repaints
     self._timer_pending   = false      -- a timer tick held back by an unread page
     self._keyboard_height = 0
+    -- Command history (this session, newest last), recalled with Up/Down.
+    -- _hist_pos is the entry currently shown (nil = editing a fresh line), and
+    -- _hist_draft is what was typed before recall started, so stepping back past
+    -- the newest command returns it.
+    self._history         = {}
+    self._hist_pos        = nil
+    self._hist_draft      = nil
     -- Default the on-screen keyboard OFF when a physical/Bluetooth keyboard is
     -- active. HIDPassthrough / the externalkeyboard plugin flip
     -- Device:hasKeyboard() to true while one is connected, so that's our signal.
@@ -256,6 +266,62 @@ function GameView:handleEvent(event)
     return false
 end
 
+-- ── Title-bar icons ────────────────────────────────────────────────────────────
+
+-- TitleBar draws its icons at DGENERIC_ICON_SIZE * its size ratio, with
+-- button_padding around them. Read both off the class so our third icon keeps
+-- following it, and so the title padding we widen below matches exactly.
+local function _iconMetrics()
+    local size = Screen:scaleBySize(G_defaults:readSetting("DGENERIC_ICON_SIZE")
+                                    * TitleBar.left_icon_size_ratio)
+    return size, TitleBar.button_padding
+end
+
+function GameView:_iconSlotWidth()
+    local size, pad = _iconMetrics()
+    return size + pad
+end
+
+-- A pencil next to the hamburger, opening this game's notes. TitleBar has room
+-- for only one icon per side, so we add ours straight to the OverlapGroup that
+-- it is, positioned by overlap_offset (which OverlapGroup:paintTo honours for
+-- any child).
+--
+-- It is inserted BEFORE the menu button on purpose: TitleBar stretches that
+-- button's tap zone two icon widths to its right (so the screen corner is easy
+-- to hit), which covers our pencil, and a container offers an event to its
+-- children in order — first match wins.
+-- The stock pencil, unless the user dropped their own icon into KOReader's user
+-- icon directory (DataDir/icons/frotz_notes.svg or .png) — IconWidget searches
+-- that directory by name, so their file simply wins.
+local function _notesIcon()
+    local base = DataStorage:getDataDir() .. "/icons/frotz_notes"
+    for _i, ext in ipairs({ ".svg", ".png" }) do
+        if lfs.attributes(base .. ext, "mode") == "file" then return "frotz_notes" end
+    end
+    return "edit"
+end
+
+function GameView:_addNotesButton()
+    if not self.save_dir then return end   -- nowhere to keep the notes
+    local size, pad = _iconMetrics()
+    self._notes_button = IconButton:new{
+        icon           = _notesIcon(),
+        width          = size,
+        height         = size,
+        padding        = pad,
+        -- Left edge just past the menu button's icon, leaving a 2*pad gap.
+        overlap_offset = { pad + size + pad, 0 },
+        callback       = function() self:showNotes() end,
+        show_parent    = self,
+    }
+    local at = #self._title_bar + 1
+    for i, child in ipairs(self._title_bar) do
+        if child == self._title_bar.left_button then at = i; break end
+    end
+    table.insert(self._title_bar, at, self._notes_button)
+end
+
 -- ── Widget construction ────────────────────────────────────────────────────────
 
 function GameView:_build()
@@ -272,8 +338,14 @@ function GameView:_build()
         left_icon              = "appbar.menu",
         left_icon_tap_callback = function() self:showMenu() end,
         close_callback         = function() self:onClose() end,
+        -- TitleBar centres the title between one reserved icon slot per side.
+        -- We add a third icon (notes) inside the left slot, so widen the text
+        -- padding by another slot's worth on BOTH sides: the title stays
+        -- centred and truncates before it can run under the pencil.
+        title_h_padding        = Size.padding.large + self:_iconSlotWidth(),
         show_parent            = self,
     }
+    self:_addNotesButton()
     self._title_h = self._title_bar:getHeight()
 
     self._scroll_margin = Size.padding.large
@@ -311,6 +383,15 @@ function GameView:_build()
             end
             return orig_show(iw, ...)
         end
+
+        -- Up/Down recall earlier commands instead of moving the cursor between
+        -- lines: the command field is a single line, so there is no line to move
+        -- to. Both ways of pressing an arrow land here — the on-screen
+        -- keyboard's arrows (symbols page) call VirtualKeyboard:upLine(), which
+        -- calls the input box's, and a physical keyboard's arrows reach
+        -- InputText:onKeyPress, which calls the same methods.
+        self._input_widget.upLine   = function() gameview:_recallHistory(-1) end
+        self._input_widget.downLine = function() gameview:_recallHistory(1) end
     end
 
     local send_btn = Button:new{
@@ -613,6 +694,81 @@ function GameView:getFocusableWidgetXY()
 end
 
 function GameView:moveFocusTo()
+    return false
+end
+
+-- ── Command history ────────────────────────────────────────────────────────────
+-- The commands typed this session, recalled with Up/Down like a shell prompt.
+-- Kept in memory only: it is a typing aid for the session in front of you, not
+-- something worth writing to disk on every turn.
+
+local MAX_HISTORY = 50
+
+function GameView:_pushHistory(cmd)
+    if not cmd or cmd == "" then return end
+    -- Repeating the same command (very common: "look", "wait") should not fill
+    -- the history with copies of itself.
+    if self._history[#self._history] ~= cmd then
+        self._history[#self._history + 1] = cmd
+        if #self._history > MAX_HISTORY then table.remove(self._history, 1) end
+    end
+    self._hist_pos   = nil
+    self._hist_draft = nil
+end
+
+-- delta -1 = one command older, +1 = one newer. Stepping newer past the last
+-- command restores whatever was half-typed when recall started.
+function GameView:_recallHistory(delta)
+    if self._polling or #self._history == 0 then return end
+    local n = #self._history
+
+    local pos
+    if self._hist_pos == nil then
+        if delta > 0 then return end        -- nothing newer than what you're typing
+        self._hist_draft = self._input_widget:getText() or ""
+        pos = n
+    else
+        pos = self._hist_pos + delta
+        if pos < 1 then pos = 1 end
+        if pos > n then                      -- back to the half-typed line
+            self._hist_pos = nil
+            self:_setInputText(self._hist_draft or "")
+            return
+        end
+    end
+
+    self._hist_pos = pos
+    self:_setInputText(self._history[pos])
+end
+
+-- setText leaves the cursor where it was; put it after the recalled text so the
+-- command can be edited or sent straight away. Method names vary across KOReader
+-- versions, hence the guards.
+function GameView:_setInputText(text)
+    local iw = self._input_widget
+    iw:setText(text)
+    if iw.moveCursorToCharPos then
+        pcall(function() iw:moveCursorToCharPos(#text + 1) end)
+    elseif iw.goToEnd then
+        pcall(function() iw:goToEnd() end)
+    end
+    UIManager:setDirty(self, "ui")
+end
+
+-- A physical keyboard's Up/Down only reaches InputText:upLine/downLine (which we
+-- rebound above) while the field has text in it: when it is empty, InputText
+-- declines the key so a FocusManager can move focus, and the event falls through
+-- to us. An empty field is exactly when the last command is wanted back, so
+-- catch it here. Anything else is left alone.
+function GameView:onKeyPress(key)
+    if not key then return false end
+    if key["Up"] then
+        self:_recallHistory(-1)
+        return true
+    elseif key["Down"] then
+        self:_recallHistory(1)
+        return true
+    end
     return false
 end
 
@@ -958,6 +1114,7 @@ function GameView:onSubmit()
     -- line input: echo the command immediately for responsiveness. The VM also
     -- echoes it as an "input"-styled run, which _storyToBuf drops to avoid a dup.
     local cmd = raw:match("^%s*(.-)%s*$") or ""
+    self:_pushHistory(cmd)
     self:_cancelTimer()
     if self.transcript ~= "" then
         self.transcript = self.transcript .. "\n"
@@ -1490,6 +1647,87 @@ function GameView:_showFontSizeDialog()
             })
         end,
     })
+end
+
+-- ── Notes ──────────────────────────────────────────────────────────────────────
+-- One plain-text note per game, kept with that game's saves as
+-- frotz_saves/<game>/notes.txt: it stays with the autosave and the save slots
+-- (so it survives the story file moving), and it is readable off-device with any
+-- text editor.
+
+function GameView:_notesPath()
+    return self.save_dir and (self.save_dir .. "/notes.txt") or nil
+end
+
+function GameView:_readNotes()
+    local path = self:_notesPath()
+    if not path then return "" end
+    local f = io.open(path, "r")
+    if not f then return "" end
+    local text = f:read("*a") or ""
+    f:close()
+    return text
+end
+
+-- An emptied note removes the file, so "nothing written" stays "no file".
+function GameView:_writeNotes(text)
+    local path = self:_notesPath()
+    if not path then return false, _("no save directory") end
+    if not text or text:gsub("%s", "") == "" then
+        os.remove(path)
+        return true
+    end
+    local f, err = io.open(path, "w")
+    if not f then return false, err end
+    f:write(text)
+    f:close()
+    return true
+end
+
+-- The notes editor: a floating dialog over the game, not a screen of its own, so
+-- the story stays visible while you write about it.
+function GameView:showNotes()
+    if not self:_notesPath() then return end
+    local dialog
+    -- Take the game's keyboard down while the dialog has one of its own, and
+    -- give it back exactly as the player left it.
+    local game_kb_was_up = self._keyboard_visible
+    if game_kb_was_up then self._input_widget:onCloseKeyboard() end
+    dialog = InputDialog:new{
+        title         = _("Notes"),
+        input         = self:_readNotes(),
+        input_hint    = _("Puzzles, map, things to try…"),
+        allow_newline = true,
+        cursor_at_end = true,
+        text_height   = math.floor(self._sh * 0.4),
+        buttons = {{
+            {
+                text     = _("Cancel"),
+                id       = "close",
+                callback = function() UIManager:close(dialog) end,
+            },
+            {
+                text     = _("Save"),
+                callback = function()
+                    local ok, err = self:_writeNotes(dialog:getInputText())
+                    UIManager:close(dialog)
+                    if not ok then
+                        UIManager:show(InfoMessage:new{
+                            text = T(_("Couldn't save the notes: %1"), tostring(err)),
+                        })
+                    end
+                end,
+            },
+        }},
+        close_callback = function()
+            if game_kb_was_up then self._input_widget:onShowKeyboard() end
+            UIManager:setDirty(self, "ui")
+        end,
+    }
+    UIManager:show(dialog)
+    -- Same rule as the game's own input field: no on-screen keyboard when a
+    -- physical one is attached (see the Device:hasKeyboard() note in init).
+    if not Device:hasKeyboard() then dialog:onShowKeyboard() end
 end
 
 -- ── Save / restore slots ────────────────────────────────────────────────────────
