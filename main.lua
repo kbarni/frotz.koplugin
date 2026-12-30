@@ -31,10 +31,7 @@ local MAX_RECENT        = 10
 local DEFAULT_SIMPLEUI_ROWS = 3
 
 -- ── Interpreter binary lookup ────────────────────────────────────────────────────
--- Prefer a per-arch binary under binaries/<arch>/, fall back to bin/ (the host
--- spike build used by the emulator). Arch detection is best-effort and finalized
--- with the cross-builds in Phase 5; the file-existence scan is self-correcting
--- when only one arch is actually present.
+-- Each interpreter lives at binaries/<arch>/<name>.
 
 -- Device ABI, not binary ABI: our VMs are statically linked, but a hard-float
 -- (armhf) binary still won't run on a soft-float (armel) userspace, and
