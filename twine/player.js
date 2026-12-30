@@ -1,5 +1,7 @@
-// twine/player.js — entry point: qjs player.js [--images=DIR] story.html
+// twine/player.js — entry point: qjs player.js [--images=DIR] [--store=FILE] story.html
 //
+// --store=FILE: where the story's own saved games and achievements are kept
+// between plays (see store.js). Without it they last until the process ends.
 // --images=DIR: where data: images are decoded to (the plugin passes a folder
 // in the game's save directory). Without it such images show their alt text.
 //
@@ -15,6 +17,7 @@ import { Protocol } from "./protocol.js";
 import { visibleRuns } from "./writer.js";
 import { createFormat } from "./formats/index.js";
 import { ImageTable } from "./images.js";
+import { Store } from "./store.js";
 
 // Links the player adds itself at a dead end. Far above any per-passage id.
 const SYS_UNDO = 1000001;
@@ -56,6 +59,7 @@ function screenRuns() {
 }
 
 function sendScreen(extra) {
+    engine.store.flush();
     proto.update({
         runs: screenRuns(),
         line: !!engine.lineRequest,
@@ -68,7 +72,7 @@ const io = {
     // Blocks until the player types an answer. The passage is half rendered,
     // so saving or undoing is refused until the question is answered.
     askLine(eng, prompt, def) {
-        const runs = eng.markSeen(visibleRuns(eng.runs));
+        const runs = eng.markSeen(visibleRuns(eng.runs, eng.regions));
         runs.push({ text: "\n\n", style: "normal", link: 0 });
         runs.push({ text: String(prompt), style: "alert", link: 0 });
         if (def) runs.push({ text: ` (${def})`, style: "normal", link: 0 });
@@ -123,9 +127,10 @@ function main() {
     let story;
     const args = scriptArgs.slice(1);
     const path = args.filter((a) => !a.startsWith("--")).pop();
+    const storeArg = args.find((a) => a.startsWith("--store="));
     const imagesArg = args.find((a) => a.startsWith("--images="));
     try {
-        if (!path) throw new Error("usage: qjs player.js [--images=DIR] story.html");
+        if (!path) throw new Error("usage: qjs player.js [--images=DIR] [--store=FILE] story.html");
         const html = std.loadFile(path);
         if (html === null) throw new Error("Can't read " + path);
         story = extract(html);
@@ -136,6 +141,7 @@ function main() {
 
     engine = new Engine(story, io, createFormat);
     engine.images = new ImageTable(path, imagesArg ? imagesArg.slice("--images=".length) : null);
+    if (storeArg) engine.store = new Store(storeArg.slice("--store=".length), story.ifid);
     // Author JavaScript calls Math.random directly; route it through the
     // engine's seeded generator so undo and saves replay the same rolls.
     Math.random = () => engine.rng.next();

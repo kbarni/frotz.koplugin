@@ -9,9 +9,10 @@
 //      to hooks, using the engine's regions instead of a DOM.
 // Unsupported macros render nothing and are logged once (see engine.warn).
 
-import { parseLink } from "./common.js";
+import { parseLink, hiddenSelectors, sidebarHidden } from "./common.js";
 import { GotoSignal } from "../engine.js";
 import { clone } from "../state.js";
+import { visibleRuns } from "../writer.js";
 
 // ── markup parser ────────────────────────────────────────────────────────────
 
@@ -392,6 +393,10 @@ function tokenize(src) {
             continue;
         }
         if (s.startsWith("...", i)) { toks.push({ k: "..." }); i += 3; continue; }
+        // JavaScript that Harlowe lets through: !$x, &&, ||, 's tags.join(' ').
+        if ((m = at(/&&|\|\|/y, s, i))) { toks.push({ k: "id", v: m[0] === "&&" ? "and" : "or" }); i += 2; continue; }
+        if ((m = at(/\.([A-Za-z]\w*)/y, s, i)) && toks.length) { toks.push({ k: ".", v: m[1] }); i += m[0].length; continue; }
+        if (c === "!" && s[i + 1] !== "=") { toks.push({ k: "!" }); i++; continue; }
         if ((m = at(/>=|<=|!=|==|[-+*\/%<>(),=]/y, s, i))) { toks.push({ k: m[0] }); i += m[0].length; continue; }
         if ((m = at(/[A-Za-z][A-Za-z0-9]*/y, s, i))) { toks.push({ k: "id", v: m[0] }); i += m[0].length; continue; }
         if (c === "#") {                                  // colour literal
@@ -494,7 +499,9 @@ class ExprParser {
             const p = this.peek();
             if (!(this.kw(p, "and") || this.kw(p, "or"))) break;
             this.i++;
-            const r = this.notE();
+            // `$a > 1 and < 4`: the left side carries over.
+            const op = this.peek();
+            const r = lastCmp && op && /^[<>]=?$/.test(op.k) ? this.comparison(lastCmp.l) : this.notE();
             const node = { type: p.v.toLowerCase(), l, r };
             if (r.type === "cmp") lastCmp = r;
             else if (lastCmp) node.elide = lastCmp;    // `$a is 1 or 2`
@@ -511,8 +518,8 @@ class ExprParser {
         return this.comparison();
     }
 
-    comparison() {
-        let l = this.additive();
+    comparison(left) {
+        let l = left || this.additive();
         for (;;) {
             const p = this.peek();
             let op = null;
@@ -523,6 +530,7 @@ class ExprParser {
                     if (this.kw(this.peek(), "in")) { this.i++; op = "notin"; }
                     else op = "isnot";
                 } else if (this.kw(this.peek(), "in")) { this.i++; op = "in"; }
+                else if (this.peek() && /^[<>]=?$/.test(this.peek().k)) op = this.next().k;   // `$a is < 3`
                 else if (this.kw(this.peek(), "a") || this.kw(this.peek(), "an")) { this.i++; op = "isa"; }
                 else op = "is";
             } else if (this.kw(p, "contains")) { this.i++; op = "contains"; }
@@ -561,14 +569,31 @@ class ExprParser {
             this.i++;
             return { type: "neg", e: this.unary() };
         }
+        if (this.peek() && this.peek().k === "!") {
+            this.i++;
+            return { type: "not", e: this.unary() };
+        }
         return this.postfix();
     }
 
     postfix() {
         let e = this.primary();
-        while (this.peek() && this.peek().k === "'s") {
-            this.i++;
-            e = { type: "prop", obj: e, key: this.propKey() };
+        for (;;) {
+            const p = this.peek();
+            if (p && p.k === "'s") {
+                this.i++;
+                e = { type: "prop", obj: e, key: this.propKey() };
+            } else if (p && p.k === ".") {
+                this.i++;
+                if (this.peek() && this.peek().k === "(") {
+                    this.i++;
+                    const args = this.args();
+                    this.expect(")");
+                    e = { type: "method", obj: e, name: p.v, args };
+                } else {
+                    e = { type: "prop", obj: e, key: p.v === "length" ? { kind: "length" } : { kind: "name", v: p.v } };
+                }
+            } else break;
         }
         return e;
     }
@@ -634,6 +659,7 @@ class ExprParser {
                 }
                 if (w === "true") return { type: "lit", v: true };
                 if (w === "false") return { type: "lit", v: false };
+                if (w === "null" || w === "undefined") return { type: "lit", v: null };
                 if (w === "it") return { type: "it" };
                 if (w === "its") return { type: "prop", obj: { type: "it" }, key: this.propKey() };
                 if (w === "time") return { type: "time" };
@@ -817,6 +843,10 @@ function getProp(obj, key, rng) {
     throw new Error(`I can't get "${key.v ?? key.n}" of ${typeName(obj)}`);
 }
 
+// The JavaScript methods authors reach for; none of them changes its object.
+const METHODS = new Set(["join", "slice", "concat", "includes", "indexOf", "lastIndexOf", "split",
+    "replace", "trim", "toUpperCase", "toLowerCase", "charAt", "substring", "substr", "startsWith", "endsWith"]);
+
 function setProp(obj, key, value) {
     if (Array.isArray(obj)) {
         const idx = sequenceIndex(obj.length, key);
@@ -850,7 +880,7 @@ const NOOP_CHANGERS = ["textcolour", "textcolor", "colour", "color", "textrotate
 const SILENT_COMMANDS = ["scroll", "iconundo", "iconredo", "iconfullscreen", "iconrestart",
     "iconcounter", "debug", "mockvisits", "mockturns", "animate", "enchant", "enchantin",
     "change", "meter", "sidebar", "replacewith", "appendwith", "prependwith", "pagerefresh",
-    "fullscreen", "gotourl", "openurl", "alert", "savegame", "loadgame", "forgetundos",
+    "fullscreen", "gotourl", "alert", "forgetundos",
     "forgetvisits", "redirect", "ignore", "storylet", "exclusivity", "urgency", "track",
     "startrecording", "stoprecording", "cleartimers", "hookrefs"];
 
@@ -868,6 +898,7 @@ export class Harlowe {
         this.startup = tagged("startup");
         this.headers = tagged("header");
         this.footers = tagged("footer");
+        this.hides = hiddenSelectors(engine.story.styles);
     }
 
     init() {}
@@ -890,10 +921,42 @@ export class Harlowe {
         if (this.engine.history.length === 1) {
             for (const p of this.startup) this.renderSource(p.text, w);
         }
+        // ?SideBar exists before anything can write to it; it goes to the end below.
+        const sidebar = w.openRegion(["?sidebar"]);
+        w.closeRegion(sidebar);
         for (const p of this.headers) this.renderSource(p.text, w);
         this.renderSource(passage.text, w);
         for (const p of this.footers) this.renderSource(p.text, w);
+        this.placeSidebar(sidebar, passage, w);
         this.flushBindings();
+    }
+
+    // Harlowe's side bar holds only undo icons until the story appends its own
+    // things to it (stats, inventory, save links). It stands beside the text;
+    // here it follows it, under a rule.
+    placeSidebar(id, passage, w) {
+        w.finish();
+        const [open, close] = this.engine._bounds(id);
+        const bar = w.runs.splice(open, close - open + 1);
+        if (!visibleRuns(bar).length || sidebarHidden(this.hides, "tw-sidebar", passage.tags)) return;
+        w.text("\n\n\u2014 \u2014 \u2014\n");
+        w.runs.push(...bar);
+    }
+
+    // <input data-varname="name">: the widespread script that stores a text
+    // field in a story variable needs a page; the command line does its job.
+    onHtmlInput(attrs, w) {
+        const name = attrs["data-varname"];
+        if (!name || !/^(text|number|)$/i.test(attrs.type || "")) return;
+        const vars = this.engine.vars;
+        const rid = w.openRegion([]);
+        const draw = (bw) => bw.text("[" + (toText(vars[name]) || "\u2026") + "]");
+        draw(w);
+        w.closeRegion(rid);
+        this.engine.requestLine((value) => {
+            vars[name] = value;
+            this.engine.fillRegion(rid, draw, "replace");
+        });
     }
 
     renderSource(src, w) {
@@ -902,7 +965,7 @@ export class Harlowe {
             throw new Error("too much nesting (does a passage display itself?)");
         }
         try {
-            this.renderNodes(this.parsed(src), w, { lastCond: undefined, toggles: {}, heading: null, num: 0 });
+            w.scoped(() => this.renderNodes(this.parsed(src), w, { lastCond: undefined, toggles: {}, heading: null, num: 0 }));
         } finally {
             this.depth--;
         }
@@ -1027,7 +1090,8 @@ export class Harlowe {
             return this.applyChanger(null, n.hook, w, scope);
         }
         if (isCommand(value)) return value.command(w, scope);
-        if (isChanger(value)) return;
+        // (save-game:) answers whether it worked, to an (if:); alone it shows nothing.
+        if (isChanger(value) || /^save-?game$/i.test(n.chain[0].name)) return;
         this.printValue(value, w);
     }
 
@@ -1073,6 +1137,14 @@ export class Harlowe {
                     return getProp(obj, { kind: "name", v: key.v }, this.engine.rng);
                 }
                 return getProp(obj, key, this.engine.rng);
+            }
+            case "method": {
+                const obj = this.eval(node.obj, ctx);
+                if (!(typeof obj === "string" || Array.isArray(obj)) || !METHODS.has(node.name)
+                        || typeof obj[node.name] !== "function") {
+                    throw new Error(`I can't do ".${node.name}()" on ${typeName(obj)}`);
+                }
+                return obj[node.name](...this.args(node, ctx));
             }
             case "neg": return -num(this.eval(node.e, ctx));
             case "not": return !this.bool(this.eval(node.e, ctx));
@@ -1231,7 +1303,7 @@ export class Harlowe {
         for (const s of opts.styles) w.beginStyle(s);
         if (opts.collapse) w.beginStyle("collapse");
         if (opts.verbatim) w.text(hook.src);
-        else this.renderNodes(hook.body, w, { lastCond: undefined, toggles: {}, heading: null, num: 0 });
+        else w.scoped(() => this.renderNodes(hook.body, w, { lastCond: undefined, toggles: {}, heading: null, num: 0 }));
         if (opts.collapse) w.endStyle("collapse");
         for (const s of opts.styles) w.endStyle(s);
     }
@@ -1299,8 +1371,22 @@ export class Harlowe {
         const pending = this.bindings;
         this.bindings = [];
         if (!pending.length) return;
+        let paged = false;
         for (const b of pending) {
             const t = b.c.target;
+            // (click: ?page): a tap anywhere, for "tap to continue" text. Anywhere
+            // turns pages here, so a link stands where the text will appear; one
+            // at a time, as each click in a browser reveals the next piece.
+            if (t && t.hookref === "page") {
+                if (paged) { this.bindings.push(b); continue; }
+                paged = true;
+                engine.fillRegion(b.anchor, (w) => engine.addLink(w, " [more]", () => {
+                    engine.fillRegion(b.anchor, b.render, "replace");
+                    if (b.c.goto) engine.goto(b.c.goto);
+                    this.flushBindings();
+                }), "replace");
+                continue;
+            }
             const ids = t && t.hookref ? engine.regionsNamed("?" + t.hookref)
                 : typeof t === "string" ? engine.wrapText(t) : [];
             if (!ids.length) {
@@ -1321,7 +1407,7 @@ export class Harlowe {
                 if (!bounds) continue;
                 for (let i = bounds[0] + 1; i < bounds[1]; i++) {
                     const r = engine.runs[i];
-                    if (r.mark === undefined && r.text.trim() !== "") r.link = linkId;
+                    if (r.mark === undefined && (r.img || r.text.trim() !== "")) r.link = linkId;
                 }
             }
         }
@@ -1482,8 +1568,12 @@ const MACROS = {
     mouseoutprepend(node, ctx) { return clickChanger(this, node, ctx, "prepend"); },
     clickgoto(node, ctx) {
         const v = a1(this, node, ctx);
-        this.bindings.push({ c: { target: v[0], mode: "click", goto: toText(v[1]) }, anchor: 0, render: () => {} });
-        return NOOP;
+        const c = { target: v[0], mode: "click", goto: toText(v[1]) };
+        return command((w) => {
+            const anchor = w.openRegion([]);
+            w.closeRegion(anchor);
+            this.bindings.push({ c, anchor, render: () => {} });
+        });
     },
     mouseovergoto(node, ctx) { return MACROS.clickgoto.call(this, node, ctx); },
 
@@ -1560,8 +1650,30 @@ const MACROS = {
             }
         });
     },
-    restart() { return NOOP; },
-    reload() { return NOOP; },
+    restart() { return command(() => this.engine.requestRestart()); },
+    reload() { return command(() => this.engine.requestRestart()); },
+    openurl(node, ctx) {
+        const url = toText(a1(this, node, ctx)[0]);
+        return command((w) => w.text(url));      // nothing to open it with: show it
+    },
+
+    // The story's own saved games: slot -> { file, data }, see store.js.
+    savegame(node, ctx) {
+        const [slot, file] = a1(this, node, ctx);
+        const engine = this.engine;
+        if (!engine.replaying) {
+            engine.store.set("saves", toText(slot), { file: toText(file), data: engine.saveData() });
+        }
+        return true;
+    },
+    loadgame(node, ctx) {
+        const slot = toText(a1(this, node, ctx)[0]);
+        return command(() => {
+            const save = this.engine.store.get("saves", slot);
+            if (!save) throw new Error(`there's no saved game in "${slot}"`);
+            this.engine.requestLoad(save.data);
+        });
+    },
 
     // loops
     for(node, ctx) {
@@ -1786,7 +1898,9 @@ const MACROS = {
         const all = [...this.engine.story.passages.keys()].map((n) => passageMap(this.engine, n));
         return v[0] && v[0].lambda ? all.filter((p) => this.runLambda(v[0].lambda, p, ctx).pass) : all;
     },
-    savedgames() { return new Map(); },
+    savedgames() {
+        return new Map(Object.entries(this.engine.store.section("saves")).map(([slot, s]) => [slot, s.file]));
+    },
     currenttime() {
         const d = new Date();
         const h = d.getHours(), m = d.getMinutes();

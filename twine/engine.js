@@ -15,9 +15,11 @@ import { Writer, visibleRuns } from "./writer.js";
 import { serialize, deserialize, Rng } from "./state.js";
 import { log } from "./protocol.js";
 import { ImageTable } from "./images.js";
+import { Store } from "./store.js";
 
 const MAX_UNDO = 100;
 const MAX_JUMPS = 50;
+const MAX_RESTARTS = 5;
 
 // "640", "640px" → 640; "100%", "auto" → undefined.
 function pixels(v) {
@@ -46,6 +48,10 @@ export class Engine {
         // The player replaces this with one that knows the story's folder and
         // the cache for data: images; without them only remote images resolve.
         this.images = new ImageTable(null, null);
+        // What outlasts a restart (saved games, achievements); the player
+        // replaces it with one backed by a file.
+        this.store = new Store(null, story.ifid);
+        this._restarts = 0;            // restarts the story made since the last action
         this._shown = new WeakMap();   // moment -> Set of image numbers it showed
         this._reset();
         this.format = createFormat(this);
@@ -64,6 +70,7 @@ export class Engine {
         this.clock = 0;          // virtual ms since the passage was entered
         this.lineRequest = null;
         this.pendingGoto = null;
+        this.pendingJump = null;    // a restart or a loaded game, see _navigate
         this.replaying = false;
         this._prompts = [];
         this._linkIds = 0;
@@ -91,10 +98,12 @@ export class Engine {
     get passageName() { return this.current ? this.current.passage : null; }
 
     // Log an unsupported feature once per run (stderr, not the story).
-    warn(what) {
+    warn(what) { this.note("unsupported: " + what); }
+
+    note(what) {
         if (this._warned.has(what)) return;
         this._warned.add(what);
-        log("unsupported: " + what);
+        log(what);
     }
 
     start() {
@@ -102,7 +111,7 @@ export class Engine {
         const start = this.story.start;
         if (!start) throw new Error("The story has no starting passage.");
         this._enter(start.name);
-        this._navigate();
+        this._navigate(true);
     }
 
     restart() {
@@ -126,7 +135,30 @@ export class Engine {
         this.pendingGoto = String(name);
     }
 
+    // The story restarts itself, or loads one of its own saved games. Both stop
+    // the code that asked, like goto().
+    requestRestart() {
+        this._jump(() => {
+            if (++this._restarts > MAX_RESTARTS) {
+                this._appendError("The story keeps restarting itself.");
+                return;
+            }
+            this.restart();
+        });
+    }
+
+    requestLoad(data) {
+        this._jump(() => this.loadData(data));
+    }
+
+    _jump(fn) {
+        this.pendingJump = fn;
+        throw new GotoSignal(null);
+    }
+
     _enter(name) {
+        // SugarCube's Config.navigation.override may send the player elsewhere.
+        if (this.format.redirect) name = this.format.redirect(name);
         const p = this.passage(name);
         if (!p) {
             this._appendError(`There is no passage named "${name}".`);
@@ -165,15 +197,31 @@ export class Engine {
         w.finish();
     }
 
-    _navigate() {
-        for (let n = 0; this.pendingGoto !== null; n++) {
+    // Follow the jumps asked for. rendered: the jump came from drawing the
+    // passage on top of the undo stack, not from a player's action. Such a
+    // passage was never seen, so it leaves no undo step (undoing to it would
+    // show the half-drawn page).
+    _navigate(rendered) {
+        for (let n = 0; this.pendingJump || this.pendingGoto !== null; n++) {
+            if (this.pendingJump) {
+                const jump = this.pendingJump;
+                this.pendingJump = null;
+                this.pendingGoto = null;
+                try {
+                    jump();
+                } catch (e) {
+                    this._appendError("Error: " + e.message);
+                }
+                return;
+            }
             const target = this.pendingGoto;
             this.pendingGoto = null;
             if (n >= MAX_JUMPS) {
                 this._appendError("Too many passage jumps in a row.");
                 break;
             }
-            this._enter(target);
+            if ((rendered || n > 0) && this.moments.length) this.moments.pop();
+            if (!this._enter(target)) break;
         }
     }
 
@@ -185,13 +233,17 @@ export class Engine {
         if (this.format.restore) this.format.restore(deserialize(m.fmt));
     }
 
+    // Returns the passage that drawing this one jumps to, or null.
     _replay(m) {
+        let jumped = null;
         this._restore(m);
         this.pendingGoto = null;
         this.replaying = true;
         this._prompts = m.prompts.slice();
         try {
             this._begin(m);
+            jumped = this.pendingGoto;
+            this.pendingGoto = null;
             for (const a of m.actions) {
                 if (a[0] === "link") this.activate(a[1]);
                 else if (a[0] === "timer") this.fireTimers();
@@ -200,17 +252,23 @@ export class Engine {
         } finally {
             this.replaying = false;
             this.pendingGoto = null;
+            this.pendingJump = null;
         }
+        return jumped;
     }
 
     // Run one player action, record it in the moment, then follow any jump.
     _act(record, fn) {
         const m = this.current;
-        if (!this.replaying) m.actions.push(record);
+        if (!this.replaying) {
+            m.actions.push(record);
+            this._restarts = 0;
+        }
         this._run(fn);
-        if (this.pendingGoto === null) return;
+        if (this.pendingGoto === null && !this.pendingJump) return;
         if (this.replaying) {
             this.pendingGoto = null;
+            this.pendingJump = null;
             return;
         }
         // The action left the passage: undo should land just before it.
@@ -337,6 +395,28 @@ export class Engine {
             else if (open >= 0) return [open, i];
         }
         return null;
+    }
+
+    // Hide or show a region in place (its text stays, see visibleRuns).
+    hideRegion(id, hidden) {
+        const r = this.regions.get(id);
+        if (r) r.hidden = hidden;
+    }
+
+    // Change the classes of the element behind a region; a class the story's
+    // stylesheet hides takes the element with it.
+    setClasses(id, names, mode) {
+        const r = this.regions.get(id);
+        if (!r) return;
+        for (const c of names) {
+            const name = "." + c, has = r.names.includes(name);
+            const want = mode === "toggle" ? !has : mode === "add";
+            if (want === has) continue;
+            r.names = want ? r.names.concat(name) : r.names.filter((n) => n !== name);
+            if (this.hiddenClasses && this.hiddenClasses.has(c)) {
+                r.hidden = r.names.some((n) => n[0] === "." && this.hiddenClasses.has(n.slice(1)));
+            }
+        }
     }
 
     regionExists(id) { return this._bounds(id) !== null; }
@@ -468,7 +548,7 @@ export class Engine {
 
     // ── screen, undo, saves ────────────────────────────────────────────────
 
-    screen() { return visibleRuns(this.runs); }
+    screen() { return visibleRuns(this.runs, this.regions); }
 
     isDeadEnd(runs) {
         return !runs.some((r) => r.link) && !this.lineRequest && this.nextTimerDelay() === null;
@@ -504,6 +584,10 @@ export class Engine {
         }
         this.history = Array.isArray(d.history) ? d.history : [];
         this.moments = [d.moment];
-        this._replay(d.moment);
+        const jumped = this._replay(d.moment);
+        if (jumped !== null) {     // saved while drawing a passage that moves on
+            this.pendingGoto = jumped;
+            this._navigate(true);
+        }
     }
 }

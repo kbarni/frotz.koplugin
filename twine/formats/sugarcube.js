@@ -6,11 +6,12 @@
 // The DOM and jQuery do not exist: author scripts get inert stand-ins, and
 // macros that only style or animate the page do nothing.
 
-import { parseLink, parseDuration } from "./common.js";
+import { parseLink, parseDuration, hiddenSelectors, hiddenClasses, sidebarHidden } from "./common.js";
 import { GotoSignal } from "../engine.js";
-import { clone } from "../state.js";
-import { Writer } from "../writer.js";
+import { clone, serialize, deserialize } from "../state.js";
+import { Writer, visibleRuns } from "../writer.js";
 import { Revisions } from "./revision.js";
+import { installExtensions } from "./sugarext.js";
 
 // ── markup parser ────────────────────────────────────────────────────────────
 
@@ -41,18 +42,48 @@ function at(re, s, i) {
     return re.exec(s);
 }
 
+// Index just past the string opening at i, or -1 when that quote opens none:
+// as in SugarCube, a string can't hold a backslash at a line's end, and a quote
+// without a partner is an ordinary character (`$name.match(/^["']/)`).
+function stringEnd(s, i) {
+    for (let j = i + 1; j < s.length; j++) {
+        if (s[j] === s[i]) return j + 1;
+        if (s[j] === "\\" && s[++j] === "\n") return -1;
+    }
+    return -1;
+}
+
+// Index of the "]]" ending the [[link]] opened at i, or -1. A setter may hold
+// brackets of its own: [[Clear|notes][$notes to []]].
+function linkClose(s, i) {
+    let e = s.indexOf("]]", i + 2);
+    if (e < 0) return -1;
+    // [[Go|$args[0]]]: the first "]" closes the index.
+    if (s[e + 2] === "]" && /\[[^\]]*$/.test(s.slice(i + 2, e))) e++;
+    const split = s.indexOf("][", i + 2);
+    if (split < 0 || split > e) return e;
+    let depth = 0;
+    for (let j = split + 2; j < s.length && s[j] !== "\n"; j++) {
+        if (s[j] === '"' || s[j] === "'") {
+            const q = stringEnd(s, j);
+            if (q > 0) j = q - 1;
+        } else if (s[j] === "[") depth++;
+        else if (s[j] === "]" && depth-- === 0) return s[j + 1] === "]" ? j : e;
+    }
+    return e;
+}
+
 // End of a macro's arguments: index of the ">>" that closes it.
 function argsEnd(s, i) {
     while (i < s.length) {
         const c = s[i];
         if (c === '"' || c === "'" || c === "`") {
-            let j = i + 1;
-            while (j < s.length && s[j] !== c) j += s[j] === "\\" ? 2 : 1;
-            i = j + 1;
+            const e = stringEnd(s, i);
+            i = e < 0 ? i + 1 : e;
             continue;
         }
         if (c === "[" && s[i + 1] === "[") {
-            const e = s.indexOf("]]", i + 2);
+            const e = linkClose(s, i);
             if (e >= 0) { i = e + 2; continue; }
         }
         if (c === ">" && s[i + 1] === ">") return i;
@@ -103,6 +134,7 @@ class Parser {
     // ctx: { name, clauses } of the container being filled, or null.
     seq(ctx) {
         const s = this.s;
+        const begin = this.i;
         const nodes = [];
         let text = "";
         const flush = () => {
@@ -141,7 +173,15 @@ class Parser {
             if (c === "\\") {
                 const m = at(/\\[ \t]*\n[ \t]*\\?/y, s, i);
                 if (m) { this.i += m[0].length; continue; }
-                if (lineStart) { this.i++; continue; }   // "\" opening the passage
+                // Also at either edge of the passage or of a macro's body:
+                // <<else>>\<</if>>.
+                if (lineStart || i === begin) { this.i++; continue; }
+                const edge = at(/\\[ \t]*/y, s, i)[0].length + i;
+                const tag = ctx && s[edge] === "<" ? this.tagAt(edge) : null;
+                if (edge >= s.length || (tag && (tag.close ? tag.name === ctx.name : ctx.clauses.includes(tag.name)))) {
+                    this.i = edge;
+                    continue;
+                }
             }
             if (c === "\n") {
                 const m = at(/\n[ \t]*\\/y, s, i);
@@ -201,9 +241,18 @@ class Parser {
                 const e = s.indexOf("@@", i + 2);
                 if (e >= 0) {
                     const inner = s.slice(i + 2, e);
-                    const semi = inner.indexOf(";");
-                    const body = semi >= 0 ? inner.slice(semi + 1) : inner;
-                    push({ t: "inline", nodes: new Parser(body, this.custom).parse() });
+                    // @@#id;.class;color:red;text@@ — ids and classes name the
+                    // element for <<replace "#id">>; styles are dropped.
+                    const names = [];
+                    let from = 0, m;
+                    while ((m = at(/\s*((?:[#.][\w-]+)+)\s*;/y, inner, from))) {
+                        names.push(...m[1].match(/[#.][\w-]+/g));
+                        from += m[0].length;
+                    }
+                    while ((m = at(/\s*[\w-]+\s*:[^;\n]*;/y, inner, from))) from += m[0].length;
+                    const semi = from || names.length ? -1 : inner.indexOf(";");
+                    const body = inner.slice(semi >= 0 ? semi + 1 : from);
+                    push({ t: "inline", names, nodes: new Parser(body, this.custom).parse() });
                     this.i = e + 2;
                     continue;
                 }
@@ -242,7 +291,7 @@ class Parser {
             const src = pipe >= 0 ? m[1].slice(pipe + 1) : m[1];
             return { node: { t: "image", title, src, target: m[2], setter: m[3] }, end: i + m[0].length };
         }
-        const e = s.indexOf("]]", i + 2);
+        const e = linkClose(s, i);
         if (e < 0) return null;
         const inner = s.slice(i + 2, e);
         const split = inner.indexOf("][");
@@ -306,10 +355,10 @@ export function desugar(src, opts = {}) {
     while (i < s.length) {
         const c = s[i];
         if (c === '"' || c === "'" || c === "`") {
-            let j = i + 1;
-            while (j < s.length && s[j] !== c) j += s[j] === "\\" ? 2 : 1;
-            out += s.slice(i, j + 1);
-            i = j + 1;
+            let e = stringEnd(s, i);
+            if (e < 0) e = i + 1;
+            out += s.slice(i, e);
+            i = e;
             continue;
         }
         if (c === "$" && /[A-Za-z_]/.test(s[i + 1] || "") && !/[\w$.]/.test(s[i - 1] || "")) {
@@ -358,11 +407,12 @@ const DOM_WALK = new Set(["firstChild", "lastChild", "nextSibling", "previousSib
     "firstElementChild", "lastElementChild", "nextElementSibling", "previousElementSibling"]);
 
 // Something that swallows any use: jQuery calls, document lookups, UI APIs.
-function inert(onWiki) {
+// over: members that do something after all; onCall: what calling it returns.
+function inert(over, onCall) {
     const fn = function () { return proxy; };
     const proxy = new Proxy(fn, {
         get(_t, prop) {
-            if (prop === "wiki" && onWiki) return (text) => { onWiki(String(text)); return proxy; };
+            if (over && Object.prototype.hasOwnProperty.call(over, prop)) return over[prop];
             if (prop === "length") return 0;
             if (DOM_WALK.has(prop)) return null;
             if (prop === Symbol.toPrimitive) return () => "";
@@ -371,7 +421,7 @@ function inert(onWiki) {
             return proxy;
         },
         set() { return true; },
-        apply() { return proxy; },
+        apply(_t, _self, args) { return (onCall && onCall(...args)) || proxy; },
         construct() { return proxy; },
     });
     return proxy;
@@ -394,6 +444,22 @@ export class SugarCube {
         this.done = [];
         this.revision = null;           // Twine 1 revision macros (revision.js)
         this.timedGoto = null;
+        this.shadow = new Set();        // variables a <<capture>> or widget lends to later actions
+        this.events = [];               // $(document).on(":passagestart", …)
+        this.dialog = { title: "", parts: [], open: false };
+        this.regions = {};              // this page's "bar" and "dialog" regions
+        this.bar = true;                // false once the story destroys its UI bar
+        installExtensions();
+        // Older SugarCubes left their Util in reach; a story's own one wins.
+        if (globalThis.Util === undefined) {
+            globalThis.Util = {
+                slugify: (t) => String(t).trim().replace(/[^\w\s\u2013\u2014-]+/g, "")
+                    .replace(/[_\s\u2013\u2014-]+/g, "-").toLowerCase(),
+                escape: (t) => String(t).replace(/[&<>"'`]/g, (c) => `&#${c.charCodeAt(0)};`),
+            };
+        }
+        this.hides = this.twine1 ? [] : hiddenSelectors(engine.story.styles);
+        engine.hiddenClasses = this.twine1 ? null : hiddenClasses(this.hides);
         this.buildEnv();
     }
 
@@ -424,8 +490,13 @@ export class SugarCube {
             State,
             setup: {},
             settings: {},
-            Setting: inert(),
-            Config: new Proxy({}, { get: (t, k) => (k in t ? t[k] : (t[k] = inert())), set: () => true }),
+            Setting: null,          // needs env.settings, see below
+            // What a story reads back must be what it set; sections it only
+            // writes to exist, everything else is undefined as in SugarCube.
+            Config: {
+                debug: false, history: { controls: true, maxStates: 40 }, macros: {},
+                navigation: {}, passages: { nobr: false }, saves: {}, ui: {}, audio: {},
+            },
             Story: {
                 get title() { return story.name; },
                 get ifId() { return story.ifid; },
@@ -433,6 +504,7 @@ export class SugarCube {
                 get: passageNamed,
                 lookup: (prop, value) => [...story.passages.values()]
                     .filter((p) => (prop === "tags" ? p.tags.includes(value) : p[prop] === value)).map(passageObj),
+                lookupWith: (fn) => [...story.passages.values()].map(passageObj).filter(fn),
                 filter: (fn) => [...story.passages.values()].map(passageObj).filter(fn),
             },
             Engine: {
@@ -440,7 +512,7 @@ export class SugarCube {
                 show: () => {},
                 backward: () => engine.warn("Engine.backward()"),
                 forward: () => {},
-                restart: () => engine.warn("Engine.restart()"),
+                restart: () => engine.requestRestart(),
                 get state() { return "idle"; },
                 isIdle: () => true,
             },
@@ -477,13 +549,14 @@ export class SugarCube {
                 if (!names.length) names = [engine.passageName];
                 return Math.min(...names.flat().map((n) => engine.visits[n] || 0));
             },
+            hasVisited: (...names) => names.flat().every((n) => (engine.visits[n] || 0) > 0),
             visitedTags: (...tags) => engine.history.filter((n) => {
                 const p = engine.passage(n);
                 return p && tags.flat().every((t) => p.tags.includes(t));
             }).length,
             lastVisited: (...names) => {
                 const h = engine.history;
-                return Math.max(...names.flat().map((n) => {
+                return Math.min(...names.flat().map((n) => {
                     const i = h.lastIndexOf(n);
                     return i < 0 ? -1 : h.length - 1 - i;
                 }));
@@ -497,15 +570,24 @@ export class SugarCube {
             tags: (name) => (engine.passage(name || engine.passageName) || { tags: [] }).tags.slice(),
             turns: () => engine.history.length,
             time: () => engine.clock,
-            memorize: (k, v) => { self.env.setup["__mem_" + k] = v; },
-            recall: (k, d) => { const v = self.env.setup["__mem_" + k]; return v === undefined ? d : v; },
-            forget: (k) => { delete self.env.setup["__mem_" + k]; },
+            // Kept between plays (achievements, endings seen), see store.js.
+            memorize: (k, v) => { engine.store.set("memory", String(k), JSON.parse(serialize(v ?? null))); },
+            recall: (k, d) => {
+                const v = engine.store.get("memory", String(k));
+                return v === undefined ? d : deserialize(JSON.stringify(v));
+            },
+            forget: (k) => engine.store.delete("memory", String(k)),
             clone: (v) => clone(v),
-            UI: inert(), UIBar: inert(), Dialog: inert(), Save: inert(), SimpleAudio: inert(),
+            UI: this.buildUI(), Dialog: this.buildDialog(), Save: this.buildSave(), SimpleAudio: inert(),
+            UIBar: inert({
+                destroy: () => { self.bar = false; },
+                update: () => self.engine.fillRegion(self.regions.bar, (w) => self.sidebarText(w), "replace"),
+            }),
+            setPageElement: () => null,
             LoadScreen: inert(), L10n: inert(), l10nStrings: {},
             Wikifier: function (_dest, text) { self.wikiIntoCurrent(String(text)); },
             importScripts: () => Promise.resolve(), importStyles: () => Promise.resolve(),
-            $: inert(), jQuery: inert(), document: inert(), window: globalThis,
+            $: null, jQuery: null, document: inert(), window: globalThis,
             prehistory: {}, predisplay: {}, prerender: {}, postdisplay: {}, postrender: {},
             // Author scripts and macro libraries check this before loading.
             version: {
@@ -515,7 +597,16 @@ export class SugarCube {
                 toString() { return "2.36.1"; },
             },
         };
-        this.env.SugarCube = { version: this.env.version, Config: this.env.Config, Engine: this.env.Engine,
+        // history.go(0) and location.reload(): how a story starts itself over.
+        const reload = () => engine.requestRestart();
+        globalThis.history = { go: (n) => { if (!n) reload(); }, back() {}, forward() {}, pushState() {}, replaceState() {} };
+        globalThis.location = { href: "", hash: "", search: "", hostname: "", protocol: "file:", reload };
+        this.env.$ = this.env.jQuery = this.buildJQuery();
+        this.env.Setting = this.buildSetting(this.env.settings);
+        if (this.legacy) this.env.config = this.env.Config;     // SugarCube 1's name for it
+        this.env.SugarCube = { UI: this.env.UI, UIBar: this.env.UIBar, Dialog: this.env.Dialog,
+            settings: this.env.settings,
+            version: this.env.version, Config: this.env.Config, Engine: this.env.Engine,
             Macro: this.env.Macro, State: State, Story: this.env.Story, setup: this.env.setup };
         this.env.V = State.variables;
         this.env.T = this.temps;
@@ -523,6 +614,249 @@ export class SugarCube {
         this.env.Wikifier.formatters = [];      // Twine 1 scripts add markup rules to it
         this.envNames = Object.keys(this.env);
     }
+
+    // Setting.addToggle(…) & co: nobody can change them here, but story code
+    // reads the defaults.
+    buildSetting(settings) {
+        const defs = new Map();
+        const run = (name, fn) => {
+            if (typeof fn !== "function") return;
+            try { fn.call({ name }); } catch (e) { this.engine.warn(`setting "${name}": ${e && e.message}`); }
+        };
+        const add = (fallback) => (name, def = {}) => {
+            defs.set(name, def);
+            settings[name] = def.default ?? fallback(def);
+            run(name, def.onInit);
+        };
+        return {
+            addHeader() {}, addToggle: add(() => false), addList: add((d) => (d.list || [])[0]),
+            addRange: add((d) => d.max), addValue: add(() => undefined),
+            load() {}, save() {}, isEmpty: () => !defs.size, has: (n) => defs.has(n), get: (n) => defs.get(n),
+            delete: (n) => { defs.delete(n); delete settings[n]; },
+            reset: (n) => { if (defs.has(n)) settings[n] = defs.get(n).default; },
+            setValue: (n, v) => { settings[n] = v; run(n, (defs.get(n) || {}).onChange); },
+            getValue: (n) => settings[n],
+        };
+    }
+
+    // The dialog box. There are no windows here: an open dialog is written at
+    // the end of the page, and closing it takes it away again.
+    buildDialog() {
+        const show = (part) => { this.dialog.parts.push(part); this.drawDialog(); return dialog; };
+        const wiki = (text) => show((w) => this.renderText(String(text), w));
+        const dialog = {
+            create: (title) => { this.dialog = { title: String(title ?? ""), parts: [], open: false }; return dialog; },
+            setup: (title) => { dialog.create(title); return body; },
+            wiki, append: (html) => show((w) => w.markup(String(html))),
+            wikiPassage: (name) => show((w) => MACROS.include.call(this, { args: JSON.stringify(String(name)) }, w)),
+            empty: () => { this.dialog.parts = []; this.drawDialog(); return dialog; },
+            open: () => { this.dialog.open = true; this.drawDialog(); return dialog; },
+            close: () => { this.dialog.open = false; this.drawDialog(); return dialog; },
+            isOpen: () => this.dialog.open, resize: () => dialog, body: () => body,
+        };
+        // $(Dialog.setup("Title")).wiki("text"), the older way to fill it.
+        const body = inert({ wiki, append: dialog.append, empty: dialog.empty });
+        this.dialogBody = body;
+        return dialog;
+    }
+
+    drawDialog() {
+        const d = this.dialog;
+        // Asked for while the page is drawn: render() shows it at the end.
+        if (!this.regions.dialog) return;
+        this.engine.fillRegion(this.regions.dialog, (w) => {
+            if (!d.open) return;
+            w.text("\n\n\u2014 \u2014 \u2014\n");
+            if (d.title) {
+                w.beginStyle("sub");
+                w.text(d.title);
+                w.endStyle("sub");
+                w.text("\n\n");
+            }
+            for (const part of d.parts) part(w);
+            const closes = (r) => r.link && /^\s*(close|cancel|ok)\s*$/i.test(r.text);
+            if (w.runs.some(closes)) return;
+            w.text("\n\n");
+            this.addLink(w, "Close", () => this.env.Dialog.close());
+        }, "replace");
+    }
+
+    // Save.autosave and Save.slots: the story's own saved games, in the store
+    // (the plugin's save slots are a different thing). Callbacks and exports
+    // stay inert.
+    buildSave() {
+        const engine = this.engine;     // its store is set after this runs
+        const allowed = () => {
+            const fn = this.env.Config.saves && this.env.Config.saves.isAllowed;
+            return typeof fn !== "function" || !!this.hook("saves.isAllowed", fn, null);
+        };
+        const has = (key) => engine.store.get("sugarcube", key) !== undefined;
+        const save = (key, title, metadata) => {
+            if (!allowed()) return false;
+            if (!this.engine.replaying) {
+                engine.store.set("sugarcube", key, { title: String(title ?? this.engine.passageName), date: Date.now(),
+                    metadata: JSON.parse(serialize(metadata ?? null)), data: this.engine.saveData() });
+            }
+            return true;
+        };
+        const load = (key) => {
+            const s = engine.store.get("sugarcube", key);
+            if (!s) return false;
+            return this.engine.requestLoad(s.data);
+        };
+        const get = (key) => {
+            const s = engine.store.get("sugarcube", key);
+            return s ? { title: s.title, date: s.date, metadata: s.metadata } : null;
+        };
+        const drop = (key) => { const had = has(key); engine.store.delete("sugarcube", key); return had; };
+        const slot = (n) => "slot" + n;
+        const count = () => Object.keys(engine.store.section("sugarcube")).filter((k) => k.startsWith("slot")).length;
+        const autosave = inert({ ok: () => true, has: () => has("auto"), get: () => get("auto"),
+            load: () => load("auto"), save: (title, meta) => save("auto", title, meta), delete: () => drop("auto") });
+        const slots = inert({ ok: () => true, length: 8, count, isEmpty: () => count() === 0,
+            has: (n) => has(slot(n)), get: (n) => get(slot(n)), load: (n) => load(slot(n)),
+            save: (n, title, meta) => save(slot(n), title, meta), delete: (n) => drop(slot(n)) });
+        return inert({ autosave, slots, ok: () => true,
+            clear: () => { for (const k of Object.keys(engine.store.section("sugarcube"))) engine.store.delete("sugarcube", k); return true; } });
+    }
+
+    // Config.saves.autosave: true, a list of passage tags, or a function.
+    autosave(passage) {
+        const when = this.env.Config.saves && this.env.Config.saves.autosave;
+        const now = typeof when === "function" ? this.hook("saves.autosave", when, null)
+            : Array.isArray(when) ? when.some((t) => passage.tags.includes(t)) : when === true;
+        if (now) this.env.Save.autosave.save();
+    }
+
+    // The windows SugarCube opens itself. Saving belongs to the plugin's menu.
+    buildUI() {
+        const say = (title, ...parts) => {
+            this.dialog = { title, parts, open: true };
+            this.drawDialog();
+        };
+        const saves = () => say("Saves", (w) =>
+            w.text("Use \u201cSave game\u201d and \u201cRestore game\u201d in this game\u2019s menu."));
+        return inert({
+            alert: (msg) => say("", (w) => w.text(String(msg))),
+            saves, save: saves, load: saves,
+            // Losing the game to a stray tap can't be undone, so ask, as SugarCube does.
+            restart: () => say("Restart", (w) => {
+                w.text("Start over? Unsaved progress will be lost.\n\n");
+                this.addLink(w, "Restart", () => this.engine.requestRestart());
+                w.text("    ");
+                this.addLink(w, "Cancel", () => this.env.Dialog.close());
+            }),
+        });
+    }
+
+    // jQuery, as far as it makes sense without a page: SugarCube's events on
+    // the document, and showing, hiding and filling elements by id or class.
+    buildJQuery() {
+        const on = (once) => (names, a, b) => {
+            const fn = typeof b === "function" ? b : a;
+            for (const n of String(names).split(/\s+/)) {
+                if (n[0] === ":" && typeof fn === "function") this.events.push({ name: n.replace(/(.)\..*$/, "$1"), fn, once });
+            }
+            return page;
+        };
+        const page = inert({
+            on: on(false), one: on(true),
+            off: (names) => {
+                this.events = this.events.filter((e) => !String(names).split(/\s+/).includes(e.name));
+                return page;
+            },
+        });
+        const select = (selector) => {
+            const each = (fn) => (...args) => {
+                for (const id of this.selectorRegions(selector)) fn(id, ...args);
+                return found;
+            };
+            const classes = (mode) => each((id, names) =>
+                this.engine.setClasses(id, String(names ?? "").split(/\s+/).filter(Boolean), mode));
+            const found = inert({
+                addClass: classes("add"), removeClass: classes("remove"), toggleClass: classes("toggle"),
+                show: each((id) => this.engine.hideRegion(id, false)),
+                hide: each((id) => this.engine.hideRegion(id, true)),
+                empty: each((id) => this.engine.fillRegion(id, () => {}, "replace")),
+                wiki: each((id, text) => this.engine.fillRegion(id, (w) => this.renderText(String(text), w), "append")),
+            });
+            return found;
+        };
+        return inert({ wiki: (text) => this.silently(String(text)) }, (what) => {
+            if (what === this.env.document) return page;
+            if (what === this.dialogBody) return what;
+            return typeof what === "string" && /^\s*[#.][\w-]+(\s*,\s*[#.][\w-]+)*\s*$/.test(what) ? select(what) : null;
+        });
+    }
+
+    fire(name) {
+        for (const e of this.events.filter((x) => x.name === name)) {
+            if (e.once) this.events = this.events.filter((x) => x !== e);
+            this.hook(name, e.fn, this.env.document, { type: name, passage: this.env.Story.get(this.engine.passageName), content: inert() });
+        }
+    }
+
+    // predisplay["name"] = function (task) {…} and its four siblings.
+    tasks(kind, ...args) {
+        for (const [name, fn] of Object.entries(this.env[kind])) {
+            if (typeof fn === "function") this.hook(kind, fn, this.env.Story.get(this.engine.passageName), ...args, name);
+        }
+    }
+
+    // Author code run around a passage: its failure must not take the page along.
+    hook(what, fn, self, ...args) {
+        try {
+            return fn.apply(self, args);
+        } catch (e) {
+            if (e instanceof GotoSignal) throw e;
+            this.engine.warn(`${what} code: ${e && e.message}`);
+            return undefined;
+        }
+    }
+
+    // Config.navigation.override: called by the engine before every passage.
+    redirect(name) {
+        const fn = this.env.Config.navigation && this.env.Config.navigation.override;
+        if (typeof fn !== "function") return name;
+        const to = this.hook("navigation override", fn, null, name);
+        return typeof to === "string" && this.engine.passage(to) ? to : name;
+    }
+
+    // ── variables kept for later ───────────────────────────────────────────
+
+    varStore(name) { return name[0] === "$" ? this.engine.vars : this.temps; }
+
+    // Set these variables while fn runs, then put the old values back.
+    withVars(vars, fn) {
+        const old = vars.map(([name]) => [name, this.varStore(name)[name.slice(1)]]);
+        const put = (list) => {
+            for (const [name, v] of list) {
+                if (v === undefined) delete this.varStore(name)[name.slice(1)];
+                else this.varStore(name)[name.slice(1)] = v;
+            }
+        };
+        const shadow = this.shadow;
+        this.shadow = new Set([...shadow, ...vars.map(([name]) => name)]);
+        put(vars);
+        try {
+            return fn();
+        } finally {
+            put(old);
+            this.shadow = shadow;
+        }
+    }
+
+    // An action for later (a link, a timer) that must see the <<capture>>d
+    // variables and the widget's _args as they are now.
+    defer(fn) {
+        if (!this.shadow.size) return fn;
+        const vars = [...this.shadow].map((name) => [name, this.varStore(name)[name.slice(1)]]);
+        return (...args) => this.withVars(vars, () => fn(...args));
+    }
+
+    addLink(w, label, action) { return this.engine.addLink(w, label, this.defer(action)); }
+
+    after(ms, fn, repeat) { return this.engine.after(ms, this.defer(fn), repeat); }
 
     envValues() {
         this.env.V = this.engine.vars;
@@ -610,22 +944,73 @@ export class SugarCube {
         this.temps = {};
         this.done = [];
         this.depth = 0;
+        this.shadow = new Set();
+        this.regions = {};
+        this.dialog = { title: "", parts: [], open: false };
         if (this.revision) this.revision.reset();
         const engine = this.engine;
         const special = (name) => engine.passage(name);
+        this.tasks("prehistory");
+        this.fire(":passageinit");
+        this.tasks("predisplay");
         if (special("PassageReady")) this.silently(special("PassageReady").text);
+        this.fire(":passagestart");
+        this.tasks("prerender", inert());
         if (special("PassageHeader")) this.renderText(special("PassageHeader").text, w);
         this.renderPassage(passage, w);
         if (special("PassageFooter")) this.renderText(special("PassageFooter").text, w);
+        this.fire(":passagerender");
+        this.tasks("postrender", inert());
         if (special("PassageDone")) this.silently(special("PassageDone").text);
         for (const fn of this.done) fn(w);
         if (this.revision) this.revision.afterRender();
+        this.tasks("postdisplay");
+        this.renderSidebar(passage, w);
+        this.regions.dialog = w.openRegion(["#ui-dialog"]);
+        w.closeRegion(this.regions.dialog);
+        if (this.dialog.open) this.drawDialog();
+        this.fire(":passagedisplay");
+        if (engine.history.length === 1) this.fire(":storyready");
+        this.fire(":passageend");
+        this.autosave(passage);
+    }
+
+    // SugarCube's side bar: the story's status (StoryCaption) and menu
+    // (StoryMenu), redrawn with every passage. Many games keep health, money
+    // and usable items only there, so it follows the passage under a rule.
+    renderSidebar(passage, w) {
+        if (this.twine1 || !this.bar) return;
+        const bar = new Writer(this.engine);
+        this.sidebarText(bar);              // also when hidden: its code counts
+        bar.finish();
+        if (sidebarHidden(this.hides, "#ui-bar", passage.tags)) return;
+        if (!visibleRuns(bar.runs, this.engine.regions).length) return;
+        w.finish();
+        w.text("\n\n\u2014 \u2014 \u2014\n");
+        this.regions.bar = w.openRegion(["#ui-bar"]);
+        w.runs.push(...bar.runs);
+        w.closeRegion(this.regions.bar);
+    }
+
+    sidebarText(w) {
+        for (const name of ["StoryCaption", "StoryMenu"]) {
+            const p = this.engine.passage(name);
+            if (!p) continue;
+            w.paragraph();
+            this.guard(w, name, () => this.renderPassage(p, w));
+        }
     }
 
     renderPassage(p, w) {
-        const nobr = p.tags.includes("nobr");
+        const { nobr: all, onProcess } = this.env.Config.passages || {};
+        const nobr = p.tags.includes("nobr") || all === true;
+        let text = p.text;
+        if (typeof onProcess === "function") {
+            text = this.hook("onProcess", onProcess, null, { title: p.name, name: p.name, tags: p.tags.slice(), text }) ?? text;
+        }
+        text = String(text);
         if (nobr) w.beginStyle("collapse");
-        this.renderText(p.text, w);
+        this.renderText(nobr ? unbroken(text) : text, w);
         if (nobr) w.endStyle("collapse");
     }
 
@@ -683,7 +1068,12 @@ export class SugarCube {
                     break;
                 case "bullet": w.text("\u00a0\u00a0".repeat(n.depth - 1) + "\u2022\u00a0"); break;
                 case "hr": w.text("\u2014 \u2014 \u2014"); break;
-                case "inline": this.renderNodes(n.nodes, w); break;
+                case "inline": {
+                    const rid = n.names.length ? w.openRegion(n.names) : 0;
+                    this.renderNodes(n.nodes, w);
+                    if (rid) w.closeRegion(rid);
+                    break;
+                }
                 case "link": this.renderLinkNode(n, w); break;
                 case "image": {
                     // [img[$var]]: a source that is a variable is looked up.
@@ -692,7 +1082,7 @@ export class SugarCube {
                         this.engine.image(iw, { src, alt: n.title });
                     });
                     if (n.target) {
-                        this.engine.addLink(w, draw, () => {
+                        this.addLink(w, draw, () => {
                             if (n.setter) this.run(n.setter);
                             this.engine.goto(n.target);
                         });
@@ -701,7 +1091,11 @@ export class SugarCube {
                     }
                     break;
                 }
-                case "naked": this.guard(w, n.expr, () => this.printValue(this.evaluate(n.expr), w, false)); break;
+                case "naked": this.guard(w, n.expr, () => {
+                    const v = this.evaluate(n.expr);
+                    if (v === undefined || v === null) w.text(this.legacy ? "" : n.expr);
+                    else this.printValue(v, w, !this.legacy);
+                }); break;
                 case "macro":
                     if (this.revision && this.revision.takesRest(n)) {
                         // Twine 1 <<continue>>: what follows here is its last version.
@@ -738,11 +1132,25 @@ export class SugarCube {
         // no passage but reads as a variable or a call is evaluated.
         if (/^[$_][A-Za-z]|\)\s*$/.test(target) && !this.engine.passage(target)) {
             try { target = String(this.evaluate(target)); } catch (_) { /* keep literal */ }
+        } else if (!this.legacy && !this.engine.passage(target)) {
+            target = this.evalText(target);
         }
-        this.engine.addLink(w, (lw) => this.renderText(n.label, lw), () => {
+        // ['Give it to ' + $name->give]: a label of its own can be an expression.
+        const label = this.legacy || n.label === n.target ? n.label : this.evalText(n.label);
+        this.addLink(w, (lw) => this.renderText(label, lw), () => {
             if (n.setter) this.run(n.setter);
             this.engine.goto(target);
         });
+    }
+
+    // SugarCube's rule for link text: what it evaluates to when that is a
+    // string or a number, else the text itself.
+    evalText(text) {
+        if (!/["'`$_\d(]/.test(text)) return text;      // plain words: nothing to evaluate
+        let v;
+        try { v = this.evaluate(text); } catch (_) { return text; }
+        if (typeof v === "number") return String(v);
+        return typeof v === "string" && v.trim() !== "" ? v : text;
     }
 
     printValue(v, w, wiki) {
@@ -777,7 +1185,7 @@ export class SugarCube {
                 continue;
             }
             if (c === "[" && (s[i + 1] === "[" || s.startsWith("[img[", i))) {
-                const e = s.indexOf("]]", i);
+                const e = linkClose(s, i);
                 const inner = s.slice(i + 2, e < 0 ? s.length : e);
                 const split = inner.indexOf("][");
                 const { label, target } = parseLink(split >= 0 ? inner.slice(0, split) : inner, true);
@@ -832,16 +1240,11 @@ export class SugarCube {
         const args = this.parseArgs(n.args);
         args.raw = n.args;
         args.full = n.args;
-        const saved = { args: this.temps.args, contents: this.temps.contents };
-        this.temps.args = args;
-        this.temps._args = args;
-        if (n.sections) this.temps.contents = n.sections[0].raw || "";
-        try {
-            this.renderNodes(widget.nodes, w);
-        } finally {
-            this.temps.args = saved.args;
-            this.temps.contents = saved.contents;
-        }
+        // `_args` (`$args` in older versions) and a container's `_contents`
+        // belong to this call, also in the links it leaves on the page.
+        const vars = [["_args", args], ["$args", args]];
+        if (n.sections) vars.push(["_contents", n.sections[0].raw || ""]);
+        this.withVars(vars, () => this.renderNodes(widget.nodes, w));
     }
 
     callCustom(n, w) {
@@ -850,7 +1253,7 @@ export class SugarCube {
         args.raw = n.args;
         args.full = desugar(n.args);
         const self = this;
-        const output = inert((text) => self.renderText(text, w));
+        const output = inert({ wiki(text) { self.renderText(String(text), w); return output; } });
         const ctx = {
             name: n.name, args, self: def, output,
             payload: (n.sections || [{ name: n.name, args: n.args, raw: "" }]).map((s) => ({
@@ -881,14 +1284,20 @@ export class SugarCube {
 }
 
 // Macros that only affect presentation, sound or the browser.
+// (<<addclass>> & co are in MACROS: a class can hide an element.)
 const SILENT = new Set(["audio", "cacheaudio", "createaudiogroup", "createplaylist", "masteraudio",
-    "playlist", "removeaudiogroup", "removeplaylist", "waitforaudio", "track", "addclass",
-    "removeclass", "toggleclass", "copy", "redo", "stopallaudio", "unsetaudio", "css", "addstyle",
+    "playlist", "removeaudiogroup", "removeplaylist", "waitforaudio", "track", "copy", "redo", "stopallaudio", "unsetaudio", "css", "addstyle",
     "savesettings", "loadsettings", "bookmark", "saves", "restart", "theme"]);
 // Leon Arnott's Twine 1 sound macros (registered by author script, so they must
 // be skipped before custom macros run).
 const LEGACY_SOUND = new Set(["playsound", "loopsound", "pausesound", "unloopsound", "stopsound",
     "fadeinsound", "fadeoutsound", "stopallsound"]);
+
+// nobr works on the source, before it is parsed: a string in a macro may then
+// run over several lines.
+function unbroken(text) {
+    return text.replace(/\\[ \t]*\n[ \t]*/g, "").replace(/^\n+|\n+$/g, "").replace(/\n+/g, " ");
+}
 
 function linkLabelAndTarget(self, args) {
     const first = args[0];
@@ -936,16 +1345,20 @@ const MACROS = {
     display(n, w) { MACROS.include.call(this, n, w); },
     nobr(n, w) {
         w.beginStyle("collapse");
-        this.renderSection(n.sections[0], w);
+        this.renderText(unbroken(n.sections[0].raw), w);
         w.endStyle("collapse");
     },
     silently(n) { this.silentSection(n.sections[0]); },
-    capture(n, w) { this.renderSection(n.sections[0], w); },
+    capture(n, w) {
+        const names = n.args.match(/[$_][A-Za-z_$][\w$]*/g) || [];
+        this.withVars(names.map((name) => [name, this.varStore(name)[name.slice(1)]]),
+            () => this.renderSection(n.sections[0], w));
+    },
     type(n, w) { this.renderSection(n.sections[0], w); },
     do(n, w) { this.renderSection(n.sections[0], w); },
     done(n) {
         const section = n.sections[0];
-        this.done.push(() => this.silentSection(section));
+        this.done.push(this.defer(() => this.silentSection(section)));
     },
     script(n) { this.runScript(n.sections[0].raw || ""); },
     widget(n) {
@@ -965,26 +1378,26 @@ const MACROS = {
         const target = String(this.evaluate(n.args.slice(0, m.index)) ?? "");
         if (!target) return;
         if (this.timedGoto) this.engine.stopTimer(this.timedGoto);
-        this.timedGoto = this.engine.after(ms, () => this.engine.goto(target));
+        this.timedGoto = this.after(ms, () => this.engine.goto(target));
     },
     back(n, w) {
         const args = this.parseArgs(n.args);
         const label = args[0] && args[0].isLink ? args[0].text : (args[0] ?? (this.legacy ? "Back" : "Back"));
         if (!this.engine.canUndo()) return;
-        this.engine.addLink(w, String(label), () => this.engine.undo());
+        this.addLink(w, String(label), () => this.engine.undo());
     },
     return(n, w) {
         const args = this.parseArgs(n.args);
         const label = args[0] && args[0].isLink ? args[0].text : (args[0] ?? "Return");
         const prev = this.env.previous();
         if (!prev) return;
-        this.engine.addLink(w, String(label), () => this.engine.goto(prev));
+        this.addLink(w, String(label), () => this.engine.goto(prev));
     },
     link(n, w) {
         const args = this.parseArgs(n.args);
         const { label, target, setter } = linkLabelAndTarget(this, args);
         const section = n.sections ? n.sections[0] : null;
-        this.engine.addLink(w, (lw) => this.renderText(label, lw), () => {
+        this.addLink(w, (lw) => this.renderText(label, lw), () => {
             if (setter) this.run(setter);
             if (section) this.silentSection(section);
             if (target) this.engine.goto(target);
@@ -997,14 +1410,14 @@ const MACROS = {
         const { label, target } = args[0] && args[0].isLink
             ? { label: args[0].text, target: args[0].link }
             : { label: String(args[1] ?? args[0]), target: String(args[0]) };
-        this.engine.addLink(w, (lw) => this.renderText(label, lw), () => this.engine.goto(target));
+        this.addLink(w, (lw) => this.renderText(label, lw), () => this.engine.goto(target));
     },
     actions(n, w) {
         for (const a of this.parseArgs(n.args)) {
             const target = this.passageArg(a);
             if (this.engine.visits[target]) continue;
             w.text("\u2022 ");
-            this.engine.addLink(w, a && a.isLink ? a.text : target, () => this.engine.goto(target));
+            this.addLink(w, a && a.isLink ? a.text : target, () => this.engine.goto(target));
             w.newline();
         }
     },
@@ -1012,7 +1425,7 @@ const MACROS = {
         const label = String(this.parseArgs(n.args)[0] ?? "");
         const section = n.sections[0];
         const rid = w.openRegion([]);
-        this.engine.addLink(w, (lw) => this.renderText(label, lw), () =>
+        this.addLink(w, (lw) => this.renderText(label, lw), () =>
             this.engine.fillRegion(rid, (bw) => this.renderSection(section, bw), "replace"));
         w.closeRegion(rid);
     },
@@ -1032,7 +1445,7 @@ const MACROS = {
         const rid = w.openRegion([]);
         const draw = (bw) => {
             const checked = get() === on;
-            this.engine.addLink(bw, (checked ? "[x] " : "[ ] ") + (rest.find((x) => typeof x === "string" && x !== "checked") || ""), () => {
+            this.addLink(bw, (checked ? "[x] " : "[ ] ") + (rest.find((x) => typeof x === "string" && x !== "checked") || ""), () => {
                 this.run(`${name} = __v`, { __v: checked ? off : on });
                 this.engine.fillRegion(rid, draw, "replace");
             });
@@ -1042,7 +1455,7 @@ const MACROS = {
     },
     radiobutton(n, w) {
         const [name, value] = this.parseArgs(n.args);
-        this.engine.addLink(w, "( ) " + String(value), () => this.run(`${name} = __v`, { __v: value }));
+        this.addLink(w, "( ) " + String(value), () => this.run(`${name} = __v`, { __v: value }));
     },
     timed(n, w) {
         let delay = 0;
@@ -1050,7 +1463,7 @@ const MACROS = {
             delay += parseDuration(this.parseArgs(s.args || "")[0] ?? "0s") || 0;
             const rid = w.openRegion([]);
             w.closeRegion(rid);
-            this.engine.after(delay, () => this.engine.fillRegion(rid, (bw) => this.renderSection(s, bw), "replace"));
+            this.after(delay, () => this.engine.fillRegion(rid, (bw) => this.renderSection(s, bw), "replace"));
         }
     },
     repeat(n, w) {
@@ -1058,7 +1471,7 @@ const MACROS = {
         const rid = w.openRegion([]);
         w.closeRegion(rid);
         const section = n.sections[0];
-        this.engine.after(Math.max(ms, 250), () => this.engine.fillRegion(rid, (bw) => this.renderSection(section, bw), "append"), true);
+        this.after(Math.max(ms, 250), () => this.engine.fillRegion(rid, (bw) => this.renderSection(section, bw), "append"), true);
     },
     stop() { this.engine.stopTimer(); },
     switch(n, w) {
@@ -1111,6 +1524,9 @@ const MACROS = {
     replace(n) { targetMacro(this, n, "replace"); },
     append(n) { targetMacro(this, n, "append"); },
     prepend(n) { targetMacro(this, n, "prepend"); },
+    addclass(n) { classMacro(this, n, "add"); },
+    removeclass(n) { classMacro(this, n, "remove"); },
+    toggleclass(n) { classMacro(this, n, "toggle"); },
     replacelink(n, w) { revisionLink(this, n, w, false); },
     cyclinglink(n, w) { revisionLink(this, n, w, true); },
     remove(n) {
@@ -1120,11 +1536,19 @@ const MACROS = {
     },
 };
 
+function classMacro(self, n, mode) {
+    const [selector, names] = self.parseArgs(n.args);
+    if (!/^\s*[#.][\w-]+\s*$/.test(String(selector))) return;   // styling of the whole page
+    for (const id of self.selectorRegions(selector)) {
+        self.engine.setClasses(id, String(names ?? "").split(/\s+/).filter(Boolean), mode);
+    }
+}
+
 function linkAdd(self, n, w, prepend) {
     const label = String(self.parseArgs(n.args)[0] ?? "");
     const section = n.sections ? n.sections[0] : null;
     const rid = w.openRegion([]);
-    self.engine.addLink(w, (lw) => self.renderText(label, lw), () =>
+    self.addLink(w, (lw) => self.renderText(label, lw), () =>
         self.engine.fillRegion(rid, (bw) => {
             if (prepend && section) self.renderSection(section, bw);
             self.renderText(label, bw);
@@ -1148,11 +1572,11 @@ function textField(self, n, w, numeric) {
     };
     draw(w);
     w.closeRegion(rid);
-    self.engine.requestLine((value) => {
+    self.engine.requestLine(self.defer((value) => {
         self.run(`${name} = __v`, { __v: numeric ? Number(value) : value });
         self.engine.fillRegion(rid, draw, "replace");
         if (passage) self.engine.goto(self.passageArg(passage));
-    });
+    }));
 }
 
 // <<cycle "$var">><<option "Label" value>>…<</cycle>>
@@ -1179,7 +1603,7 @@ function cycleMacro(self, n, w) {
     self.run(`${name} = __v`, { __v: options[index].value });
     const rid = w.openRegion([]);
     const draw = (bw) => {
-        self.engine.addLink(bw, options[index].label, () => {
+        self.addLink(bw, options[index].label, () => {
             index = (index + 1) % options.length;
             self.run(`${name} = __v`, { __v: options[index].value });
             self.engine.fillRegion(rid, draw, "replace");
@@ -1212,7 +1636,7 @@ function revisionLink(self, n, w, cycle) {
             self.renderSection(sections[index], bw);
             return;
         }
-        self.engine.addLink(bw, (lw) => self.renderSection(sections[index], lw), () => {
+        self.addLink(bw, (lw) => self.renderSection(sections[index], lw), () => {
             index = (index + 1) % sections.length;
             self.engine.fillRegion(rid, draw, "replace");
         });

@@ -407,7 +407,11 @@ local function vm_args(vm, save_dir)
     if vm == "bocfel" then
         return { "-H" }
     elseif vm == "twine" then
-        return { _plugin_dir .. "/twine/player.js", "--images=" .. save_dir .. "/images" }
+        -- data: images are decoded into the game's save folder, not /tmp
+        -- (a small RAM disk on e-readers). The story's own saved games and
+        -- achievements outlast a session there too (twine/store.js).
+        return { _plugin_dir .. "/twine/player.js", "--images=" .. save_dir .. "/images",
+            "--store=" .. save_dir .. "/twine_store.dat" }
     end
 end
 
