@@ -1,0 +1,4 @@
+# Host (linux x86_64) interpreter binaries for the headless harness and the
+# KOReader emulator; rebuilt by `build_remglk.sh linux`. Release binaries live
+# in binaries/<arch>/ and are tracked.
+bin/

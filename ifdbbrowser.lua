@@ -40,6 +40,7 @@ local FORMAT_LABELS = {
     both  = _("Z-machine + Glulx"),
     zcode = _("Z-machine"),
     glulx = _("Glulx"),
+    tads  = _("TADS"),
     twine = _("Twine"),
 }
 
